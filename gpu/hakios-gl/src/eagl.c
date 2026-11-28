@@ -2062,8 +2062,9 @@ static const char vibrant_fragment[] =
     "  s.rgb = s.rgb / max(s.a, .005);\n"
     "  s = s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4];\n"
     "  s.a = clamp(s.a, 0., 1.);\n"
-    "  s.rgb = clamp(s.rgb * s.a, 0., 1.);\n"
-    "  result = mix(behind, s, layer.a);\n"
+    "  mediump float a = s.a * layer.a;\n"
+    "  s.rgb = clamp(s.rgb, 0., 1.);\n"
+    "  result = vec4(s.rgb * a, a) + behind * (1. - a);\n"
     "}\n";
 /*
  * Galaxy S7 port: with boot-arg glfetch=0, which keeps EXT_shader_framebuffer_fetch from CoreAnimation,
@@ -2087,8 +2088,9 @@ static const char vibrant_copy_fragment[] =
     "  s.rgb = s.rgb / max(s.a, .005);\n"
     "  s = s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4];\n"
     "  s.a = clamp(s.a, 0., 1.);\n"
-    "  s.rgb = clamp(s.rgb * s.a, 0., 1.);\n"
-    "  result = mix(behind, s, layer.a);\n"
+    "  mediump float a = s.a * layer.a;\n"
+    "  s.rgb = clamp(s.rgb, 0., 1.);\n"
+    "  result = vec4(s.rgb * a, a) + behind * (1. - a);\n"
     "}\n";
 static const char masking_fragment[] =
     "#version 300 es\n"
@@ -2900,8 +2902,9 @@ static const char group_over_fragment[] =
     "  s.rgb = s.rgb / max(s.a, .005);\n"
     "  s = s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4];\n"
     "  s.a = clamp(s.a, 0., 1.);\n"
-    "  s.rgb = clamp(s.rgb * s.a, 0., 1.);\n"
-    "  result = mix(behind, s, layer.a);\n"
+    "  mediump float a = s.a * layer.a;\n"
+    "  s.rgb = clamp(s.rgb, 0., 1.);\n"
+    "  result = vec4(s.rgb * a, a) + behind * (1. - a);\n"
     "}\n";
 static const char group_flat_fragment[] =
     "#version 300 es\n"
