@@ -388,6 +388,122 @@ my_idle_update(id self, SEL cmd, id reason)
    return idle_update_was(self, cmd, reason);
 }
 
+static BOOL
+says_no_mode(id self, SEL cmd, long mode)
+{
+   (void)self;
+   (void)cmd;
+   (void)mode;
+   return NO;
+}
+
+static BOOL
+says_no_0(id self, SEL cmd)
+{
+   (void)self;
+   (void)cmd;
+   return NO;
+}
+
+static void (*replica_set_shows_snapshot_was)(id, SEL, BOOL);
+static void
+my_replica_set_shows_snapshot(id self, SEL cmd, BOOL shows)
+{
+   (void)shows;
+   if (replica_set_shows_snapshot_was)
+      replica_set_shows_snapshot_was(self, cmd, NO);
+}
+
+static void (*wallpaper_effect_cfg_was)(id, SEL);
+static unsigned wallpaper_effect_fixed;
+#define EFFECT_BLUR_TAG 0x48455231
+
+static void
+my_wallpaper_effect_cfg(id self, SEL cmd)
+{
+   if (wallpaper_effect_cfg_was)
+      wallpaper_effect_cfg_was(self, cmd);
+   id blur_view = send0(self, "blurView");
+   long style = ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("wallpaperStyle"));
+   BOOL needs_blur = ((BOOL (*)(id, SEL, long))objc_msgSend)(self, sel_registerName("_needsBlurViewForStyle:"), style);
+   if (blur_view) {
+      ((void (*)(id, SEL, BOOL))objc_msgSend)(blur_view, sel_registerName("setHidden:"), YES);
+      ((void (*)(id, SEL, double))objc_msgSend)(blur_view, sel_registerName("setAlpha:"), 0.0);
+   }
+   id tblur = send0(self, "transitionBlurView");
+   if (tblur) {
+      ((void (*)(id, SEL, BOOL))objc_msgSend)(tblur, sel_registerName("setHidden:"), YES);
+      ((void (*)(id, SEL, double))objc_msgSend)(tblur, sel_registerName("setAlpha:"), 0.0);
+   }
+   id live = ((id (*)(id, SEL, long))objc_msgSend)(self, sel_registerName("viewWithTag:"), EFFECT_BLUR_TAG);
+   if (!needs_blur) {
+      if (live)
+         ((void (*)(id, SEL, BOOL))objc_msgSend)(live, sel_registerName("setHidden:"), YES);
+      return;
+   }
+   ((void (*)(id, SEL, BOOL))objc_msgSend)(self, sel_registerName("setOpaque:"), NO);
+   if (!live) {
+      Class ube = objc_getClass("UIBlurEffect"), uve = objc_getClass("UIVisualEffectView");
+      if (ube && uve) {
+         /* UIBlurEffectStyleSystemChromeMaterial = 10 (adapts to Light & Dark mode) */
+         id eff = ((id (*)(id, SEL, long))objc_msgSend)((id)ube, sel_registerName("effectWithStyle:"), 10);
+         live = ((id (*)(id, SEL, id))objc_msgSend)(send0((id)uve, "alloc"), sel_registerName("initWithEffect:"), eff);
+         if (live) {
+            rect_t bounds = ((rect_t (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
+            ((void (*)(id, SEL, rect_t))objc_msgSend)(live, sel_registerName("setFrame:"), bounds);
+            ((void (*)(id, SEL, unsigned long))objc_msgSend)(live, sel_registerName("setAutoresizingMask:"), 18);
+            ((void (*)(id, SEL, long))objc_msgSend)(live, sel_registerName("setTag:"), EFFECT_BLUR_TAG);
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(live, sel_registerName("setUserInteractionEnabled:"), NO);
+            ((void (*)(id, SEL, id, long))objc_msgSend)(self, sel_registerName("insertSubview:atIndex:"), live, 0);
+            if (++wallpaper_effect_fixed <= 8)
+               herodrm_log("herosb: live UIVisualEffectView in %s (style %ld)", object_getClassName(self), style);
+         }
+      }
+   }
+   if (live)
+      ((void (*)(id, SEL, BOOL))objc_msgSend)(live, sel_registerName("setHidden:"), NO);
+}
+
+/*
+ * Without Metal, PBUIMaterialCompositor has renderer == nil, so PBUIWallpaperEffectViewBase's
+ * PBUIFakeBlurView renders an empty/black IOSurface (b0=0) behind Safari Tabs and other
+ * wallpaper-effect surfaces. Replace the broken PBUIFakeBlurView with a real hardware-blurred
+ * UIVisualEffectView (CABackdropLayer) over the live wallpaper, and keep replica views on the
+ * live portalProvider.
+ */
+static void
+fix_wallpaper_replicas(void)
+{
+   dlopen("/System/Library/PrivateFrameworks/PaperBoardUI.framework/PaperBoardUI", RTLD_LAZY);
+   Class home = objc_getClass("PBUIPosterHomeViewController");
+   int hooked = 0;
+   if (home) {
+      Method m1 = class_getInstanceMethod(home, sel_registerName("showsSnapshotWhenIdleForMode:"));
+      if (m1) { method_setImplementation(m1, (IMP)says_no_mode); hooked++; }
+      Method m2 = class_getInstanceMethod(home, sel_registerName("canShowSnapshot"));
+      if (m2) { method_setImplementation(m2, (IMP)says_no_0); hooked++; }
+   }
+   Class rep = objc_getClass("PBUIEffectTrackingReplicaView");
+   if (rep) {
+      Method m3 = class_getInstanceMethod(rep, sel_registerName("setShowsSnapshot:"));
+      if (m3 && !replica_set_shows_snapshot_was) {
+         replica_set_shows_snapshot_was = (void (*)(id, SEL, BOOL))method_setImplementation(m3, (IMP)my_replica_set_shows_snapshot);
+         hooked++;
+      }
+      Method m4 = class_getInstanceMethod(rep, sel_registerName("showsSnapshot"));
+      if (m4) { method_setImplementation(m4, (IMP)says_no_0); hooked++; }
+   }
+   Class eff = objc_getClass("PBUIWallpaperEffectViewBase");
+   if (eff) {
+      Method m5 = class_getInstanceMethod(eff, sel_registerName("_configureForCurrentBlurStyle"));
+      if (m5 && !wallpaper_effect_cfg_was) {
+         wallpaper_effect_cfg_was = (void (*)(id, SEL))method_setImplementation(m5, (IMP)my_wallpaper_effect_cfg);
+         hooked++;
+      }
+   }
+   herodrm_log("herosb: wallpaper replica + effect-view live-blur hooks installed (%d/5)", hooked);
+}
+
 static void
 fix_idle_timer(void)
 {
@@ -425,6 +541,7 @@ herosb_start(void)
       dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, report_ranges);
    }
    fix_idle_timer();
+   fix_wallpaper_replicas();
    if (access(DROP_DIR "gestures.off", F_OK) != 0)
       ask_for_gestures();
    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, look_at_windows);
