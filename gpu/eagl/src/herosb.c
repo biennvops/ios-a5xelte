@@ -347,6 +347,69 @@ report_ranges(void *unused)
    herodrm_log("herosb: %u frame rate ranges raised to 60 so far", ranges_raised);
 }
 
+/*
+ * Without CommCenter, SBTelephonyManager retries CTServerConnection every 1.0 s (error 2, 5) and
+ * resets SpringBoard's idle timer with reason "IdleTimerReset", preventing Auto-Lock from ever
+ * firing. Real user touches/buttons reset backboardd's AttentionAwareness directly, and workspace
+ * transitions use their own reasons, so suppressing repeated "IdleTimerReset" restores Auto-Lock.
+ */
+static void (*idle_reset_was)(id, SEL, id);
+static id (*idle_update_was)(id, SEL, id);
+static unsigned idle_reset_suppressed;
+
+static bool
+is_idle_timer_reset_reason(id reason)
+{
+   if (reason == nil)
+      return false;
+   const char *s = ((const char *(*)(id, SEL))objc_msgSend)(reason, sel_registerName("UTF8String"));
+   return s != NULL && strcmp(s, "IdleTimerReset") == 0;
+}
+
+static void
+my_idle_reset(id self, SEL cmd, id reason)
+{
+   if (is_idle_timer_reset_reason(reason)) {
+      if (idle_reset_suppressed++ == 0)
+         herodrm_log("herosb: suppressing spurious 1s IdleTimerReset (restores Auto-Lock)");
+      return;
+   }
+   idle_reset_was(self, cmd, reason);
+}
+
+static id
+my_idle_update(id self, SEL cmd, id reason)
+{
+   if (is_idle_timer_reset_reason(reason)) {
+      if (idle_reset_suppressed++ == 0)
+         herodrm_log("herosb: suppressing spurious 1s _updateIdleTimerForReason:IdleTimerReset");
+      return nil;
+   }
+   return idle_update_was(self, cmd, reason);
+}
+
+static void
+fix_idle_timer(void)
+{
+   Class cls = objc_getClass("SBIdleTimerGlobalCoordinator");
+   if (!cls)
+      return;
+   Method m = class_getInstanceMethod(cls, sel_registerName("resetIdleTimerForReason:"));
+   if (m && !idle_reset_was) {
+      idle_reset_was = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)my_idle_reset);
+      herodrm_log("herosb: hooked SBIdleTimerGlobalCoordinator resetIdleTimerForReason:");
+   }
+   Method m2 = class_getInstanceMethod(cls, sel_registerName("_updateIdleTimerForReason:"));
+   if (m2 && !idle_update_was) {
+      char rtype[8] = "";
+      method_getReturnType(m2, rtype, sizeof(rtype));
+      if (rtype[0] == 'v') {
+         idle_update_was = (id (*)(id, SEL, id))method_setImplementation(m2, (IMP)my_idle_update);
+         herodrm_log("herosb: hooked SBIdleTimerGlobalCoordinator _updateIdleTimerForReason: (void)");
+      }
+   }
+}
+
 __attribute__((constructor)) static void
 herosb_start(void)
 {
@@ -361,6 +424,7 @@ herosb_start(void)
       raise_frame_rates();
       dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, report_ranges);
    }
+   fix_idle_timer();
    if (access(DROP_DIR "gestures.off", F_OK) != 0)
       ask_for_gestures();
    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, look_at_windows);
