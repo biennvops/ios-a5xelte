@@ -86,7 +86,7 @@ index f068b1e..a5081b0 100644
  	return true;
  }
  
-+/* Zero and clean a page-aligned kernel BO to PoC using ARM64 dc zva (no DRAM RFO) + dc cvac. */
++/* Zero and clean a page-aligned kernel BO to PoC using ARM64 dc zva (no DRAM RFO) + dc civac. */
 +static void
 +herogpu_bo_zero_clean(uintptr_t k, uint64_t size)
 +{
@@ -99,14 +99,14 @@ index f068b1e..a5081b0 100644
 +		}
 +		__asm__ volatile ("dsb ish" ::: "memory");
 +		for (uintptr_t p = k; p < k + size; p += 64) {
-+			__asm__ volatile ("dc cvac, %0" : : "r" (p) : "memory");
++			__asm__ volatile ("dc civac, %0" : : "r" (p) : "memory");
 +		}
 +		__asm__ volatile ("dsb sy" ::: "memory");
 +		return;
 +	}
 +	bzero((void *)k, size);
 +	for (uintptr_t p = k & ~(uintptr_t)63; p < k + size; p += 64) {
-+		__asm__ volatile ("dc cvac, %0" : : "r" (p) : "memory");
++		__asm__ volatile ("dc civac, %0" : : "r" (p) : "memory");
 +	}
 +	__asm__ volatile ("dsb sy" ::: "memory");
 +}
