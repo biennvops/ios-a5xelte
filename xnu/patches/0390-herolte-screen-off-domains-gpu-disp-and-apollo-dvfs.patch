@@ -1,8 +1,16 @@
 diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
-index f389afa..fec0003 100644
+index f389afa..9c06a65 100644
 --- a/bsd/dev/herolte_gpu.c
 +++ b/bsd/dev/herolte_gpu.c
-@@ -390,6 +390,8 @@ static LCK_MTX_DECLARE(hg_q_mtx_store, &hg_grp);
+@@ -374,6 +374,7 @@ static uint32_t hg_affinity = 1;
+ static uint32_t hg_flush_mode = 3;      /* 3: JS1 END_FLUSH_CLEAN + HW flush reduction (1 = full clean+inv) */
+ static uint32_t hg_pipe_on = 1;         /* 0378: overlap JS0(k) fragment with JS1(k+1) vertex/tiler on Mali-T880 */
+ static uint32_t hg_shader_mask;
++static int hg_up_state;                 /* 0 not tried, 1 up, -1 failed */
+ /* GPU VA of the job chain hg_run() starts, and of its header (for the log). */
+ static uint64_t hg_job_va = HG_TEST_VA;
+ static vm_offset_t hg_job_cpu;
+@@ -390,6 +391,8 @@ static LCK_MTX_DECLARE(hg_q_mtx_store, &hg_grp);
  #define hg_q_mtx (&hg_q_mtx_store)
  static LCK_MTX_DECLARE(hg_pt_mtx_store, &hg_grp);
  #define hg_pt_mtx (&hg_pt_mtx_store)
@@ -11,7 +19,7 @@ index f389afa..fec0003 100644
  static uint32_t hg_mmu_dirty;
  static void hgu_flush_if_dirty_locked(void);
  
-@@ -431,9 +433,74 @@ static uint64_t hg_us_since(uint64_t start);
+@@ -431,9 +434,74 @@ static uint64_t hg_us_since(uint64_t start);
  static vm_offset_t hg_g3d_top;
  static uint32_t hg_g3d_boot_pll, hg_g3d_high_pll;
  static uint8_t hg_g3d_boot_volt, hg_g3d_high_volt;
@@ -88,7 +96,7 @@ index f389afa..fec0003 100644
  
  static void
  hg_clock_report(void)
-@@ -552,8 +619,9 @@ hg_clock_set(void)
+@@ -552,8 +620,9 @@ hg_clock_set(void)
  }
  
  /*
@@ -100,7 +108,7 @@ index f389afa..fec0003 100644
   * Called ONLY with hg_mtx held (GPU idle).
   */
  static void
-@@ -581,6 +649,64 @@ hg_g3d_dvfs_locked(bool want_low)
+@@ -581,6 +650,64 @@ hg_g3d_dvfs_locked(bool want_low)
  	}
  }
  
@@ -165,6 +173,14 @@ index f389afa..fec0003 100644
  /*
   * After a job that faulted or never finished: hard-stop whatever is still
   * on a slot (as kbase does), and if a slot stays ACTIVE, soft-reset the GPU
+@@ -1672,7 +1799,6 @@ hgp_mmu_flush(uint64_t va, unsigned log2_size)
+ #define HGU_VA_END      0x80000000ull
+ #define HGU_CHUNK       0x10000ull      /* VA granule: 64 KiB */
+ #define HGU_CHUNKS      ((unsigned)((HGU_VA_END - HGU_VA_BASE) / HGU_CHUNK))
+-static int hg_up_state;                 /* 0 not tried, 1 up, -1 failed */
+ static vm_offset_t hgu_pool;
+ static uint16_t hgu_l3_of[512];         /* user L2 index -> pool table + 1 */
+ static unsigned hgu_l3_used;
 @@ -1714,6 +1840,10 @@ hg_bringup(void)
  		return false;
  	}
