@@ -1,0 +1,170 @@
+diff --git a/bsd/dev/herolte_touch.c b/bsd/dev/herolte_touch.c
+index 98a14bb..068e92b 100644
+--- a/bsd/dev/herolte_touch.c
++++ b/bsd/dev/herolte_touch.c
+@@ -18,8 +18,10 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <kern/clock.h>
++#include <kern/locks.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
++#include <mach/mach_time.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ 
+@@ -413,9 +415,12 @@ apm_start(void)
+ 	return true;
+ }
+ 
++static LCK_GRP_DECLARE(ht_apm_grp, "herolte_apm");
++static LCK_MTX_DECLARE(ht_apm_mtx, &ht_apm_grp);
++
+ /* samsung_mbox_send_data() + samsung_mbox_last_tx_done(), polled. */
+ static bool
+-apm_message(uint32_t msg0, uint32_t msg1, uint32_t msg2, uint32_t *reply)
++apm_message_locked(uint32_t msg0, uint32_t msg1, uint32_t msg2, uint32_t *reply)
+ {
+ 	unsigned n;
+ 	for (n = 0; n < 10000 && ((ht_rd(apm_mbox, MBOX_RX_IRQ0) & 1u) ||
+@@ -452,6 +457,15 @@ apm_message(uint32_t msg0, uint32_t msg1, uint32_t msg2, uint32_t *reply)
+ 	return *reply != APM_NO_ACK && *reply != APM_GPIO_ERR;
+ }
+ 
++static bool
++apm_message(uint32_t msg0, uint32_t msg1, uint32_t msg2, uint32_t *reply)
++{
++	lck_mtx_lock(&ht_apm_mtx);
++	bool ok = apm_message_locked(msg0, msg1, msg2, reply);
++	lck_mtx_unlock(&ht_apm_mtx);
++	return ok;
++}
++
+ static bool
+ apm_pmic_read(uint8_t reg, uint8_t *value)
+ {
+@@ -513,6 +527,32 @@ herolte_apm_apollo_voltage(uint8_t value)
+ 	return apm_ready && apm_pmic_write(0x1f, value);
+ }
+ 
++static bool
++apm_touch_set_power(bool on)
++{
++	uint8_t l32 = 0, l33 = 0;
++	if (!apm_ready || !apm_pmic_read(S2MPS16_L32CTRL, &l32) || !apm_pmic_read(S2MPS16_L33CTRL, &l33)) {
++		return false;
++	}
++	if ((l32 & 0x3fu) != S2MPS16_SEL_1V85 || (l33 & 0x3fu) != S2MPS16_SEL_3V3) {
++		return false;
++	}
++	if (on) {
++		if (!(l32 & S2MPS16_ENABLE) && !apm_pmic_write(S2MPS16_L32CTRL, l32 | S2MPS16_ENABLE)) {
++			return false;
++		}
++		delay(1000);
++		if (!(l33 & S2MPS16_ENABLE) && !apm_pmic_write(S2MPS16_L33CTRL, l33 | S2MPS16_ENABLE)) {
++			return false;
++		}
++		return true;
++	}
++	(void)apm_pmic_write(S2MPS16_L33CTRL, (uint8_t)(l33 & ~S2MPS16_ENABLE));
++	delay(200);
++	(void)apm_pmic_write(S2MPS16_L32CTRL, (uint8_t)(l32 & ~S2MPS16_ENABLE));
++	return true;
++}
++
+ /* Switch on tsp_io (LDO32) then tsp_avdd (LDO33) via the APM. */
+ static bool
+ apm_touch_power_on(void)
+@@ -796,6 +836,9 @@ ht_thread(__unused void *arg, __unused wait_result_t wr)
+ 	ht_msleep(20);
+ 	printf("HEROLTE TOUCH: sensing, INT=%d; polling every 5 ms\n", ht_int_low());
+ 
++	uint32_t pwoff_en = 1;
++	PE_parse_boot_argn("herotouch_pwoff", &pwoff_en, sizeof(pwoff_en));
++	bool ldos_off = false;
+ 	unsigned failures = 0, ticks = 0, last_moves = 0, last_retries = 0, last_lost = 0;
+ 	for (;;) {
+ 		/* Every ~10 s with activity: movement events and I2C recoveries. */
+@@ -807,12 +850,44 @@ ht_thread(__unused void *arg, __unused wait_result_t wr)
+ 			last_retries = ht_retries;
+ 			last_lost = ht_lost;
+ 		}
+-		if (__atomic_load_n(&herolte_screen_off_at, __ATOMIC_ACQUIRE) != 0) {
++		uint64_t off_at = __atomic_load_n(&herolte_screen_off_at, __ATOMIC_ACQUIRE);
++		if (off_at != 0) {
+ 			ht_release_all();
+ 			failures = 0;
+-			ht_msleep(250);
++			if (pwoff_en && mode != 2 && apm_ready && !ldos_off) {
++				uint64_t now = mach_absolute_time(), ns = 0;
++				if (now > off_at) {
++					absolutetime_to_nanoseconds(now - off_at, &ns);
++				}
++				if (ns >= 2ull * NSEC_PER_SEC) {
++					if (apm_touch_set_power(false)) {
++						ldos_off = true;
++					}
++				}
++			}
++			if (ldos_off) {
++				(void)assert_wait((event_t)&ht_sleep, THREAD_UNINT);
++				if (__atomic_load_n(&herolte_screen_off_at, __ATOMIC_ACQUIRE) == 0) {
++					clear_wait(current_thread(), THREAD_AWAKENED);
++				} else {
++					(void)thread_block(THREAD_CONTINUE_NULL);
++				}
++			} else {
++				ht_msleep(250);
++			}
+ 			continue;
+ 		}
++		if (ldos_off) {
++			if (apm_touch_set_power(true)) {
++				ht_msleep(70);
++				ht_bus_init();
++				for (unsigned n = 0; n < 32 && ht_event(&lines); n++) {
++				}
++				(void)ht_cmd(SEC_TS_CMD_SENSE_ON);
++				ht_msleep(10);
++			}
++			ldos_off = false;
++		}
+ 		if (ht_int_low()) {
+ 			unsigned n = 0;
+ 			while (n++ < 32 && ht_event(&lines)) {
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index b269868..017745a 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -53,6 +53,19 @@ sweet_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context)
+ 	return (int32_t)x0;
+ }
+ 
++#if defined(HEROLTE)
++static int32_t
++sweet_psci_query(uint64_t fid, uint64_t arg1)
++{
++	register uint64_t x0 __asm__("x0") = fid;
++	register uint64_t x1 __asm__("x1") = arg1;
++	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1) : :
++	    "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++	    "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
++	return (int32_t)x0;
++}
++#endif
++
+ class SweetCPU : public IOCPU {
+ 	OSDeclareDefaultStructors(SweetCPU);
+ 	const OSSymbol *cpuName = NULL;
+@@ -238,6 +251,10 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 	IOLog(CPU_PORT_NAME " CPU: %u/%u CPUs initialized, SGI1 verified\n",
+ 	    topology->num_cpus, topology->num_cpus);
+ #if defined(HEROLTE)
++	IOLog("HEROLTE PSCI: ver=%#x cpu_off_feat=%#x cpu_suspend_feat=%#x\n",
++	    sweet_psci_query(0x84000000ULL, 0),
++	    sweet_psci_query(0x8400000AULL, 0x84000002ULL),
++	    sweet_psci_query(0x8400000AULL, 0xC4000001ULL));
+ 	/* A CPU whose timer interrupt never fires still answers SGIs: sleep once
+ 	 * on each CPU. Boot does not wait for this thread, so a CPU that never
+ 	 * wakes leaves its "sleeping" line as the last one. */
