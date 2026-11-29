@@ -1,0 +1,47 @@
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 5fe96fc..ca6e0f2 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -409,6 +409,10 @@ SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+ 	}
+ 	__builtin_arm_dsb(DSB_SY);
+ 	int32_t rc = sweet_psci_cpu_on(cpu->phys_id, entry, getCPUNumber());
++	for (int retry = 0; rc == -4 && retry < 100; retry++) { /* PSCI_RET_ALREADY_ON while finishing CPU_OFF */
++		delay(100);
++		rc = sweet_psci_cpu_on(cpu->phys_id, entry, getCPUNumber());
++	}
+ 	if (log_on || rc != 0) {
+ 		IOLog(CPU_PORT_NAME " CPU: cpu=%u PSCI CPU_ON rc=%d\n", getCPUNumber(), rc);
+ 	}
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+index abf7ec7..6f18b14 100644
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -875,6 +875,11 @@ ml_cpu_can_exit(__unused int cpu_id, processor_reason_t reason)
+ 	if (CpuDataEntries[cpu_id].cpu_data_vaddr != &BootCpuData) {
+ 		return true;
+ 	}
++#elif defined(HEROLTE)
++	(void)reason;
++	if (CpuDataEntries[cpu_id].cpu_data_vaddr != &BootCpuData) {
++		return true;
++	}
+ #else
+ 	(void)reason;
+ #endif
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index b082a10..3de8bcc 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -349,6 +349,11 @@ cpu_sleep(void)
+ #endif
+ 	}
+ #else
++#if defined(HEROLTE)
++	cpu_data_ptr->cpu_sleep_token = ARM_CPU_ON_SLEEP_PATH;
++	__builtin_arm_dsb(DSB_ISH);
++	CleanPoU_Dcache();
++#endif
+ 	PE_cpu_machine_quiesce(cpu_data_ptr->cpu_id);
+ #endif
+ 	/*NOTREACHED*/

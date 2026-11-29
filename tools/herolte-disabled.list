@@ -21,4 +21,5 @@ com.apple.watchlistd
 com.apple.wifip2pd
 com.apple.coreduetd
 com.apple.SiriTTSService.TrialProxy
+com.apple.sirittsd
 com.apple.dasd
