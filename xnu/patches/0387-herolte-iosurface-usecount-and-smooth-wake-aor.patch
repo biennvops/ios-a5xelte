@@ -1,0 +1,158 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 2703ae5..cfcd430 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -4604,9 +4604,25 @@ hg_bright_thread(__unused void *arg, __unused wait_result_t wr)
+ 			want = 255u;
+ 		}
+ 		/*
+-		 * Normalize level 12..255 -> 0..243 so min slider reaches full hg_aor_max (~2.5 nits at 2556).
++		 * (0387) Smooth 60 Hz OLED AOR ramp when CoreBrightness jumps abruptly on screen-on wake
++		 * (e.g. 12 -> 73/255 in one call), while keeping interactive slider drags instant (<=16 step).
+ 		 */
+-		uint32_t u = want > 12u ? (want - 12u) : 0u;
++		uint32_t next = want;
++		if (want > applied + 16u) {
++			uint32_t delta = (want - applied + 6u) / 7u;
++			if (delta < 8u) { delta = 8u; }
++			next = applied + delta;
++			if (next > want) { next = want; }
++		} else if (applied > want + 16u) {
++			uint32_t delta = (applied - want + 6u) / 7u;
++			if (delta < 8u) { delta = 8u; }
++			next = applied > delta ? applied - delta : want;
++			if (next < want) { next = want; }
++		}
++		/*
++		 * Normalize level 12..255 -> 0..243 so min slider reaches full hg_aor_max (2531 = 0x90 0xE3).
++		 */
++		uint32_t u = next > 12u ? (next - 12u) : 0u;
+ 		uint32_t span = amax - 12u;
+ 		uint32_t off = amax - (uint32_t)(((uint64_t)u * u * span) / (243ull * 243ull));
+ 		if (off < 12u) {
+@@ -4654,11 +4670,11 @@ hg_bright_thread(__unused void *arg, __unused wait_result_t wr)
+ 		    hg_dsim_dcs_long(dsim, key2_off, sizeof(key2_off));
+ 		delay(20);
+ 		hg_wr(decon, 0x70, trig);                       /* unmask HW_TRIG */
+-		applied = want;
++		applied = next;
+ 		applied_max = amax;
+ 		if (++logged <= 25 || !ok) {
+ 			printf("HEROLTE HWBL: level %u -> AOR off=%u (0x%02x 0x%02x): %s\n",
+-			    want, off, aor[1], aor[2], ok ? "ok" : "FAIL");
++			    next, off, aor[1], aor[2], ok ? "ok" : "FAIL");
+ 		}
+ 		hg_msleep(10);
+ 	}
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index ddf9550..456931a 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -72,6 +72,7 @@ enum {
+ #define SWEET_SURFACE_ROW_ALIGN         64
+ #define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
++#define SWEET_SURFACE_STATE_USECOUNT    0x18    /* u32[2] in state page (IOSurfaceIsInUse reads u64 != 0) */
+ #define kIOSurfaceLockReadOnly          0x1
+ 
+ static IOLock       *sweet_surface_lock;
+@@ -386,6 +387,7 @@ public:
+ 	IOMemoryMap  *data;
+ 	IOMemoryMap  *state;
+ 	uint32_t      count;
++	uint32_t      useCount[2];      /* (0387) per-client category 0/1 use count for IOSurfaceIsInUse */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+@@ -399,6 +401,16 @@ SweetSurfaceRef::free()
+ 	OSSafeReleaseNULL(data);
+ 	OSSafeReleaseNULL(state);
+ 	if (surface != NULL) {
++		if (surface->state != NULL) {
++			volatile SInt32 *u = (volatile SInt32 *)((uint8_t *)surface->state->getBytesNoCopy() +
++			    SWEET_SURFACE_STATE_USECOUNT);
++			for (unsigned c = 0; c < 2; c++) {
++				if (useCount[c] > 0) {
++					OSAddAtomic(-(SInt32)useCount[c], &u[c]);
++					useCount[c] = 0;
++				}
++			}
++		}
+ 		sweet_surface_put(surface);
+ 		surface->release();
+ 		surface = NULL;
+@@ -453,7 +465,8 @@ public:
+ #endif
+ 	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
+ 
+-	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
++	IOReturn trapIncrementUse(void *id, void *category, void *, void *, void *, void *);
++	IOReturn trapDecrementUse(void *id, void *category, void *, void *, void *, void *);
+ 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+@@ -994,10 +1007,51 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ }
+ 
+ IOReturn
+-IOSurfaceRootUserClient::trapUseCount(__unused void *id, __unused void *category,
++IOSurfaceRootUserClient::trapIncrementUse(void *id, void *category,
+     void *, void *, void *, void *)
+ {
+-	return kIOReturnSuccess;
++	uint32_t sid = (uint32_t)(uintptr_t)id;
++	uint32_t cat = (uint32_t)(uintptr_t)category;
++	if (cat >= 2) {
++		return kIOReturnBadArgument;
++	}
++	IOReturn ret = kIOReturnNotFound;
++	IOLockLock(fLock);
++	SweetSurfaceRef *ref = findRef(sid, NULL);
++	if (ref != NULL && ref->surface != NULL && ref->surface->state != NULL) {
++		ref->useCount[cat]++;
++		volatile SInt32 *u = (volatile SInt32 *)((uint8_t *)ref->surface->state->getBytesNoCopy() +
++		    SWEET_SURFACE_STATE_USECOUNT);
++		OSIncrementAtomic(&u[cat]);
++		ret = kIOReturnSuccess;
++	}
++	IOLockUnlock(fLock);
++	return ret;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapDecrementUse(void *id, void *category,
++    void *, void *, void *, void *)
++{
++	uint32_t sid = (uint32_t)(uintptr_t)id;
++	uint32_t cat = (uint32_t)(uintptr_t)category;
++	if (cat >= 2) {
++		return kIOReturnBadArgument;
++	}
++	IOReturn ret = kIOReturnNotFound;
++	IOLockLock(fLock);
++	SweetSurfaceRef *ref = findRef(sid, NULL);
++	if (ref != NULL && ref->surface != NULL && ref->surface->state != NULL) {
++		if (ref->useCount[cat] > 0) {
++			ref->useCount[cat]--;
++			volatile SInt32 *u = (volatile SInt32 *)((uint8_t *)ref->surface->state->getBytesNoCopy() +
++			    SWEET_SURFACE_STATE_USECOUNT);
++			OSDecrementAtomic(&u[cat]);
++		}
++		ret = kIOReturnSuccess;
++	}
++	IOLockUnlock(fLock);
++	return ret;
+ }
+ 
+ static IOReturn
+@@ -1070,8 +1124,8 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
+ }
+ 
+ static IOExternalTrap sweet_surface_traps[] = {
+-	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+-	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapIncrementUse },
++	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapDecrementUse },
+ 	[kSweetSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
+ 	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
+ 	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
