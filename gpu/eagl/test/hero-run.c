@@ -718,6 +718,7 @@ widgets_to_background(void *unused)
 {
    static int done[512];
    static unsigned ndone;
+   unsigned pass = 0;
    (void)unused;
    if (access(DROP_DIR "widgets.fg", F_OK) == 0)
       return NULL;
@@ -738,7 +739,9 @@ widgets_to_background(void *unused)
          else
             done[(unsigned)pids[i] % 512] = pids[i];
       }
-      sleep(5);
+      sleep(pass < 24 ? 5 : 30);
+      if (pass < 24)
+         pass++;
    }
 }
 
