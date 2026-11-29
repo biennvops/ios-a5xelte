@@ -4530,8 +4530,42 @@ my_attachImage(id self, SEL selector, unsigned long target, IOSurfaceRef surface
 	 * around, to be shown): a texture that is not the surface's memory starts with what the surface holds.
 	 */
 	began = now_us();
-	if (surface_mirrored(e, image) || !surface_shared(e, image)) {
-		surface_changed(e, image);              /* (what it adds up to now) */
+	if (surface_mirrored(e, image)) {
+		/*
+		 * (Galaxy S7 port) Initialize the mirrored render-target texture on the GPU from
+		 * image->mirror instead of hashing + copying 11.3 MB of uncached Write-Combining
+		 * display memory with the CPU (~420 ms/surface -> ~1.5 ms on wake and boot).
+		 */
+		GLint read = 0, draw = 0;
+		GLboolean scissored = glIsEnabled(GL_SCISSOR_TEST);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_BGRA, image->width, image->height, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+		if (e->reader == 0) {
+			glGenFramebuffers(1, &e->reader);
+		}
+		if (e->writer == 0) {
+			glGenFramebuffers(1, &e->writer);
+		}
+		if (scissored) {
+			glDisable(GL_SCISSOR_TEST);
+		}
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
+		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->mirror, 0);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
+		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
+		glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
+		    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		if (scissored) {
+			glEnable(GL_SCISSOR_TEST);
+		}
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+		image->seed = IOSurfaceGetSeed(surface);
+	} else if (!surface_shared(e, image)) {
+		if (image->wrapped) {
+			surface_changed(e, image);      /* (what it adds up to now) */
+		}
 		surface_to_texture(e, image);
 	}
 	e->attaching += now_us() - began;
