@@ -1,0 +1,311 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index c087e87..2c0c653 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -47,6 +47,8 @@ uint64_t herolte_gpu_wait_seq(uint64_t seq, bool nonblock, uint64_t *gpu_us_out)
+ uint64_t herolte_gpu_enqueue_batch(const uint64_t *pairs, unsigned count, uint64_t *done_out, uint64_t *gpu_us_out);
+ void herolte_gpu_pin_render_big(void);
+ void herolte_gpu_pin_big_cpu(int cpu, const char *who);
++bool herolte_gpu_needs_repin(void);
++void herolte_gpu_clear_repin(void);
+ void herolte_gpu_pin_little(int cpu);
+ uint64_t herolte_gpu_tail_seq(void);
+ void herolte_gpu_wait_present(uint64_t seq);
+@@ -3082,20 +3084,52 @@ hg_run_pair(uint64_t jc0, uint64_t jc1)
+ 	hg_wr(hg_gpu, JOB_IRQ_CLEAR, jirq);
+ }
+ 
++static thread_t hg_pin_th[8];
++static volatile uint32_t hg_repin_render;
++static volatile uint32_t hg_mngs_online_mask = 0xf0u;
++
++bool
++herolte_gpu_needs_repin(void)
++{
++	return __atomic_load_n(&hg_repin_render, __ATOMIC_ACQUIRE) != 0;
++}
++
++void
++herolte_gpu_clear_repin(void)
++{
++	__atomic_store_n(&hg_repin_render, 0, __ATOMIC_RELEASE);
++}
++
+ void
+ herolte_gpu_pin_big_cpu(int cpu, const char *who)
+ {
+ 	extern struct processor *cpu_to_processor(int cpu);
+ 	extern struct processor *thread_bind(struct processor *processor);
++	extern void thread_reference(thread_t thread);
+ 	uint32_t on = 1;
+ 	PE_parse_boot_argn("herogpu_bind", &on, sizeof(on));
+ 	if (!on || cpu < 4 || cpu > 7) {
+ 		return;
+ 	}
++	if (!(__atomic_load_n(&hg_mngs_online_mask, __ATOMIC_ACQUIRE) & (1u << cpu))) {
++		return;
++	}
+ 	struct processor *big = cpu_to_processor(cpu);
+ 	if (big != NULL) {
++		thread_t cur = current_thread();
++		if (hg_pin_th[cpu] != cur) {
++			if (hg_pin_th[cpu] != NULL) {
++				thread_deallocate(hg_pin_th[cpu]);
++			}
++			thread_reference(cur);
++			hg_pin_th[cpu] = cur;
++		}
+ 		(void)thread_bind(big);
+-		printf("HEROLTE GPU: pinned %s thread to Mongoose cpu %d\n", who, cpu);
++		static uint32_t pin_logs;
++		if (pin_logs < 16) {
++			pin_logs++;
++			printf("HEROLTE GPU: pinned %s thread to Mongoose cpu %d\n", who, cpu);
++		}
+ 	}
+ }
+ 
+@@ -3671,7 +3705,7 @@ hg_cpu_up(void)
+ 				printf("NOTEFE CPU: apollo div %#x = %#x\n", off, hg_rd(apollo, off));
+ 			}
+ 			printf("NOTEFE CPU: vdd_apollo BUCK3 ctrl %#x out %#x (%s; mV = 300 + 6.25 * out)\n", b3c, b3o, vr ? "read" : "not read");
+-			uint32_t advfs = 1, alow_mv = 700;
++			uint32_t advfs = 1, alow_mv = 650;
+ 			PE_parse_boot_argn("heroapollo_dvfs", &advfs, sizeof(advfs));
+ 			PE_parse_boot_argn("heroapollo_mv", &alow_mv, sizeof(alow_mv));
+ 			uint32_t div0 = hg_rd(apollo, 0x400);
+@@ -3849,8 +3883,10 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 	/* 0470: two thresholds, each judged at the rate it applies to (728 MHz makes the same work ~3x the core time):
+ 	 * down under herogov_lo % (12) for herogov_ms at the high rate, up over herogov_hi % (50) at the low rate */
+ 	uint32_t gov = 1, gov_lo = 10, gov_hi = 40, gov_ms = 1500, gov_quiet_ms = 0, gov_switches = 0;
+-	uint32_t g3d_dvfs = 1;
++	uint32_t g3d_dvfs = 1, mngs_off_en = 1;
+ 	PE_parse_boot_argn("herogpu_dvfs", &g3d_dvfs, sizeof(g3d_dvfs));
++	PE_parse_boot_argn("heromngs_off", &mngs_off_en, sizeof(mngs_off_en));
++	uint32_t mngs_off_mask = 0;
+ 	uint32_t gov_n = 0, gov_min = 100, gov_max = 0, gov_sum = 0, gov_ticks = 0, gov_low_ms = 0;
+ 	unsigned int gov_last[8][CPU_STATE_MAX];
+ 	bool gov_have = false;
+@@ -3909,9 +3945,15 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			}
+ 		}
+ 		bool idle_low = false;
+-		if (gov) {
++		if (mngs_off_mask == 0xf0u) {
++			idle_low = true;
++			gov_low_ms += poll_ms;
++		} else if (gov) {
+ 			uint64_t busy = 0, all = 0;
+ 			for (int cpu = 4; cpu < 8; cpu++) {
++				if (mngs_off_mask & (1u << cpu)) {
++					continue;
++				}
+ 				processor_t pr = cpu_to_processor(cpu);
+ 				processor_cpu_load_info_data_t li;
+ 				mach_msg_type_number_t cnt = PROCESSOR_CPU_LOAD_INFO_COUNT;
+@@ -3955,6 +3997,37 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			idle_low = false;
+ 			gov_quiet_ms = 0;
+ 		}
++		if (mngs_off_mask != 0 && (!screen_off || wake_boost)) {
++			extern kern_return_t processor_start(struct processor *);
++			extern void processor_wait_for_start(struct processor *);
++			for (int cpu = 4; cpu < 8; cpu++) {
++				if (!(mngs_off_mask & (1u << cpu))) {
++					continue;
++				}
++				struct processor *pr = cpu_to_processor(cpu);
++				if (pr != NULL) {
++					(void)processor_start(pr);
++				}
++			}
++			for (int cpu = 4; cpu < 8; cpu++) {
++				if (!(mngs_off_mask & (1u << cpu))) {
++					continue;
++				}
++				struct processor *pr = cpu_to_processor(cpu);
++				if (pr != NULL) {
++					processor_wait_for_start(pr);
++				}
++				mngs_off_mask &= ~(1u << cpu);
++			}
++			__atomic_store_n(&hg_mngs_online_mask, 0xf0u & ~mngs_off_mask, __ATOMIC_RELEASE);
++			__atomic_store_n(&hg_repin_render, 1u, __ATOMIC_RELEASE);
++			gov_have = false;
++			static uint32_t mngs_wake_logs;
++			if (mngs_wake_logs < 8) {
++				mngs_wake_logs++;
++				printf("HEROLTE POWER: Mongoose cpu 4..7 online (PSCI CPU_ON)\n");
++			}
++		}
+ 		int want = ((screen_off && !wake_boost) || idle_low || heat_step >= 4) ? 4 : heat_step;
+ 		if (!hc.broken && want != rate) {
+ 			bool ok = hc_go(want, &rate);
+@@ -3964,6 +4037,33 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 				    rate == 4 ? hp_boot_mhz() : hc.mhz, screen_off ? "off" : "on", heat_step, top);
+ 			}
+ 		}
++		if (mngs_off_en && mngs_off_mask != 0xf0u && screen_off && !wake_boost) {
++			extern void herolte_thread_unbind(thread_t);
++			extern kern_return_t processor_exit(struct processor *);
++			__atomic_store_n(&hg_mngs_online_mask, 0u, __ATOMIC_RELEASE);
++			__atomic_store_n(&hg_repin_render, 0u, __ATOMIC_RELEASE);
++			for (int cpu = 4; cpu < 8; cpu++) {
++				if (hg_pin_th[cpu] != NULL) {
++					herolte_thread_unbind(hg_pin_th[cpu]);
++					thread_deallocate(hg_pin_th[cpu]);
++					hg_pin_th[cpu] = NULL;
++				}
++			}
++			for (int cpu = 4; cpu < 8; cpu++) {
++				if (mngs_off_mask & (1u << cpu)) {
++					continue;
++				}
++				struct processor *pr = cpu_to_processor(cpu);
++				if (pr != NULL && processor_exit(pr) == KERN_SUCCESS) {
++					mngs_off_mask |= (1u << cpu);
++				}
++			}
++			static uint32_t mngs_off_logs;
++			if (mngs_off_logs < 8) {
++				mngs_off_logs++;
++				printf("HEROLTE POWER: Mongoose cpu 4..7 off mask=%#x (PSCI CPU_OFF)\n", mngs_off_mask);
++			}
++		}
+ 		ha_apollo_go(screen_off && !wake_boost);
+ 		if (g3d_dvfs && (hg_g3d_is_low || hg_cores_are_off || hg_g3d_pd_off) && wake_boost && lck_mtx_try_lock(hg_mtx)) {
+ 			hg_g3d_wake_locked();
+diff --git a/iokit/Kernel/arm/HeroGPU.cpp b/iokit/Kernel/arm/HeroGPU.cpp
+index e7b7318..e55d592 100644
+--- a/iokit/Kernel/arm/HeroGPU.cpp
++++ b/iokit/Kernel/arm/HeroGPU.cpp
+@@ -52,6 +52,8 @@ uint64_t herolte_gpu_enqueue(unsigned js, uint64_t jc, uint64_t *done_out, uint6
+ uint64_t herolte_gpu_wait_seq(uint64_t seq, bool nonblock, uint64_t *gpu_us_out);
+ uint64_t herolte_gpu_enqueue_batch(const uint64_t *pairs, unsigned count, uint64_t *done_out, uint64_t *gpu_us_out);
+ void herolte_gpu_pin_render_big(void);
++bool herolte_gpu_needs_repin(void);
++void herolte_gpu_clear_repin(void);
+ }
+ 
+ enum {
+@@ -567,12 +569,13 @@ HeroGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
+ 		break;
+ 	}
+ 	case kHeroGPUEnqueueBatch: {
+-		if (!fPinnedBig && args->structureInputSize > 0) {
++		if ((!fPinnedBig || herolte_gpu_needs_repin()) && args->structureInputSize > 0) {
+ 			char pname[32];
+ 			proc_selfname(pname, sizeof(pname));
+ 			fPinnedBig = true;
+ 			if (strcmp(pname, "backboardd") == 0) {
+ 				herolte_gpu_pin_render_big();
++				herolte_gpu_clear_repin();
+ 			}
+ 		}
+ 		uint32_t n = args->structureInputSize / 16u;
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 017745a..5fe96fc 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -285,9 +285,13 @@ SweetCPU::free(void)
+ void
+ SweetCPU::initCPU(bool boot)
+ {
++#if !defined(HEROLTE)
+ 	if (!boot) {
+ 		panic(CPU_PORT_NAME " CPU: cpu=%u resume is not implemented", getCPUNumber());
+ 	}
++#else
++	(void)boot;
++#endif
+ 	assert(cpu_number() == (int)getCPUNumber());
+ 
+ 	ml_broadcast_cpu_event(CPU_BOOTED, getCPUNumber());
+@@ -387,16 +391,27 @@ SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+ 		code[2] = (uint32_t)entry;
+ 		code[3] = (uint32_t)((uint64_t)entry >> 32);
+ 		__builtin_arm_dsb(DSB_SY);
+-		IOLog(CPU_PORT_NAME " CPU: cpu=%u entry 0x%llx via trampoline 0x%x\n",
+-		    getCPUNumber(), (uint64_t)entry, HEROLTE_SMP_TRAMPOLINE_PA);
++		static uint32_t tramp_logged;
++		if (tramp_logged < 8) {
++			tramp_logged++;
++			IOLog(CPU_PORT_NAME " CPU: cpu=%u entry 0x%llx via trampoline 0x%x\n",
++			    getCPUNumber(), (uint64_t)entry, HEROLTE_SMP_TRAMPOLINE_PA);
++		}
+ 		entry = HEROLTE_SMP_TRAMPOLINE_PA;
+ 	}
+ #endif
+-	IOLog(CPU_PORT_NAME " CPU: cpu=%u CPU_ON target=0x%x entry_pa=0x%llx context=%u\n",
+-	    getCPUNumber(), cpu->phys_id, (uint64_t)entry, getCPUNumber());
++	static uint32_t psci_logged;
++	bool log_on = (psci_logged < 16);
++	if (log_on) {
++		psci_logged++;
++		IOLog(CPU_PORT_NAME " CPU: cpu=%u CPU_ON target=0x%x entry_pa=0x%llx context=%u\n",
++		    getCPUNumber(), cpu->phys_id, (uint64_t)entry, getCPUNumber());
++	}
+ 	__builtin_arm_dsb(DSB_SY);
+ 	int32_t rc = sweet_psci_cpu_on(cpu->phys_id, entry, getCPUNumber());
+-	IOLog(CPU_PORT_NAME " CPU: cpu=%u PSCI CPU_ON rc=%d\n", getCPUNumber(), rc);
++	if (log_on || rc != 0) {
++		IOLog(CPU_PORT_NAME " CPU: cpu=%u PSCI CPU_ON rc=%d\n", getCPUNumber(), rc);
++	}
+ 	/* cpu_start() discards PE_cpu_start's return; do not silently carry on. */
+ 	if (rc != 0) {
+ 		panic(CPU_PORT_NAME " CPU: cpu=%u NOT alive: PSCI CPU_ON rc=%d", getCPUNumber(), rc);
+@@ -407,7 +422,25 @@ SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+ void
+ SweetCPU::quiesceCPU(void)
+ {
++#if defined(HEROLTE)
++	if (getCPUNumber() == 0) {
++		panic("HEROLTE CPU: boot CPU quiesce is not supported");
++	}
++	setCPUState(kIOCPUStateStopped);
++	__atomic_store_n(&initialized, 0, __ATOMIC_RELEASE);
++	__asm__ volatile("dc civac, %0; dsb sy" : : "r"(&initialized) : "memory");
++	__builtin_arm_wsr("DAIFSet", 0xf);
++	__builtin_arm_dsb(DSB_SY);
++	register uint64_t x0 __asm__("x0") = 0x84000002ULL; /* PSCI CPU_OFF */
++	__asm__ volatile("smc #0" : "+r"(x0) : :
++	    "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
++	    "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
++	for (;;) {
++		__asm__ volatile("wfe");
++	}
++#else
+ 	panic(CPU_PORT_NAME " CPU: CPU quiesce is not implemented");
++#endif
+ }
+ 
+ void
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 6c391eb..6b5f24f 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -1908,6 +1908,24 @@ thread_bind(
+ 	return prev;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++void herolte_thread_unbind(thread_t thread);
++void
++herolte_thread_unbind(thread_t thread)
++{
++	if (thread == THREAD_NULL) {
++		return;
++	}
++	spl_t s = splsched();
++	thread_lock(thread);
++	if (thread->bound_processor != PROCESSOR_NULL) {
++		(void)thread_bind_internal(thread, PROCESSOR_NULL);
++	}
++	thread_unlock(thread);
++	splx(s);
++}
++#endif
++
+ /*
+  * thread_bind_internal:
+  *
