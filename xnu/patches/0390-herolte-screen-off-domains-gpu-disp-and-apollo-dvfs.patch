@@ -1,0 +1,554 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index f389afa..fec0003 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -390,6 +390,8 @@ static LCK_MTX_DECLARE(hg_q_mtx_store, &hg_grp);
+ #define hg_q_mtx (&hg_q_mtx_store)
+ static LCK_MTX_DECLARE(hg_pt_mtx_store, &hg_grp);
+ #define hg_pt_mtx (&hg_pt_mtx_store)
++static LCK_MTX_DECLARE(hg_disp_mtx_store, &hg_grp);
++#define hg_disp_mtx (&hg_disp_mtx_store)
+ static uint32_t hg_mmu_dirty;
+ static void hgu_flush_if_dirty_locked(void);
+ 
+@@ -431,9 +433,74 @@ static uint64_t hg_us_since(uint64_t start);
+ static vm_offset_t hg_g3d_top;
+ static uint32_t hg_g3d_boot_pll, hg_g3d_high_pll;
+ static uint8_t hg_g3d_boot_volt, hg_g3d_high_volt;
+-static bool hg_g3d_dvfs_ok, hg_g3d_is_low;
++static bool hg_g3d_dvfs_ok, hg_g3d_is_low, hg_cores_are_off, hg_g3d_pd_off;
++static uint32_t hg_pdidle_on = 1, hg_coreidle_on = 1;
++static vm_offset_t hg_g3d_pmu, hg_g3d_cmu;
++static uint32_t hg_cmu_g3d_saved[18];
++static uint32_t hg_id_cache[256];
++static bool hg_id_cached;
+ static uint64_t hg_g3d_last_job_at;
+-static void hg_g3d_dvfs_locked(bool want_low);
++static void hg_g3d_idle_locked(bool deep_pd);
++static void hg_g3d_wake_locked(void);
++
++static const uint16_t hg_cmu_g3d_regs[18] = {
++	0x200, 0x204, 0x20c, 0x210, 0x214, 0x400, 0x404, 0x408, 0x40c,
++	0x600, 0x604, 0x60c, 0x610, 0x614, 0x800, 0x804, 0x900, 0xa00,
++};
++
++static bool
++hg_power_quiet(uint32_t on, uint32_t ready, uint32_t mask)
++{
++	if (!mask) {
++		return true;
++	}
++	hg_wr(hg_gpu, on, mask);
++	for (unsigned us = 0; us < 10000; us += 10) {
++		if ((hg_rd(hg_gpu, ready) & mask) == mask) {
++			return true;
++		}
++		delay(10);
++	}
++	return false;
++}
++
++static void
++hg_cores_off_wait(void)
++{
++	if (!hg_gpu || hg_cores_are_off) {
++		return;
++	}
++	uint32_t t = hg_rd(hg_gpu, TILER_READY_LO);
++	uint32_t s = hg_rd(hg_gpu, SHADER_READY_LO);
++	uint32_t l = hg_rd(hg_gpu, L2_READY_LO);
++	if (t) { hg_wr(hg_gpu, TILER_PWROFF_LO, t); }
++	if (s) { hg_wr(hg_gpu, SHADER_PWROFF_LO, s); }
++	if (l) { hg_wr(hg_gpu, L2_PWROFF_LO, l); }
++	for (unsigned us = 0; us < 5000; us += 10) {
++		if (!hg_rd(hg_gpu, TILER_READY_LO) && !hg_rd(hg_gpu, SHADER_READY_LO) &&
++		    !hg_rd(hg_gpu, L2_READY_LO)) {
++			break;
++		}
++		delay(10);
++	}
++	hg_cores_are_off = true;
++}
++
++static bool
++hg_cores_on_all_quiet(void)
++{
++	if (!hg_gpu || !hg_cores_are_off) {
++		return true;
++	}
++	uint32_t all = hg_shader_mask ? hg_shader_mask : hg_rd(hg_gpu, SHADER_PRESENT_LO);
++	bool ok = hg_power_quiet(L2_PWRON_LO, L2_READY_LO, hg_rd(hg_gpu, L2_PRESENT_LO)) &&
++	    hg_power_quiet(SHADER_PWRON_LO, SHADER_READY_LO, all) &&
++	    hg_power_quiet(TILER_PWRON_LO, TILER_READY_LO, hg_rd(hg_gpu, TILER_PRESENT_LO));
++	if (ok) {
++		hg_cores_are_off = false;
++	}
++	return ok;
++}
+ 
+ static void
+ hg_clock_report(void)
+@@ -552,8 +619,9 @@ hg_clock_set(void)
+ }
+ 
+ /*
+- * (0382) Idle G3D DVFS: drop Mali-T880 from 650 MHz @ 700 mV to boot 260 MHz @ 600 mV when
+- * idle for > 1 s (cuts idle SoC heat), and snap back to 650 MHz before running the next job (~150 us).
++ * (0382/0390) Idle/screen-off G3D power management:
++ * - Idle > 1 s (screen on): power off shader cores/tiler/L2 and drop G3D_PLL 650 MHz @ 700 mV -> 260 MHz @ 600 mV.
++ * - Screen off: also power down pd-g3d (0x105c4060 = 0, saving CMU_G3D) when herogpu_pdidle=1.
+  * Called ONLY with hg_mtx held (GPU idle).
+  */
+ static void
+@@ -581,6 +649,64 @@ hg_g3d_dvfs_locked(bool want_low)
+ 	}
+ }
+ 
++static void
++hg_g3d_idle_locked(bool deep_pd)
++{
++	if (hg_coreidle_on && hg_up_state == 1 && !hg_g3d_pd_off) {
++		hg_cores_off_wait();
++	}
++	hg_g3d_dvfs_locked(true);
++	if (deep_pd && hg_pdidle_on && hg_up_state == 1 && !hg_g3d_pd_off) {
++		if (!hg_g3d_pmu) { hg_g3d_pmu = ml_io_map(HG_PMU_PA, 0x8000); }
++		if (!hg_g3d_cmu) { hg_g3d_cmu = ml_io_map(HG_CMU_PA, 0x1000); }
++		if (hg_g3d_pmu && hg_g3d_cmu) {
++			for (unsigned i = 0; i < 18; i++) {
++				hg_cmu_g3d_saved[i] = hg_rd(hg_g3d_cmu, hg_cmu_g3d_regs[i]);
++			}
++			hg_cores_off_wait();
++			hg_wr(hg_g3d_pmu, HG_PMU_G3D_CONF, 0);
++			bool off = false;
++			for (unsigned i = 0; i < 1000 && !off; i++) {
++				delay(10);
++				off = (hg_rd(hg_g3d_pmu, HG_PMU_G3D_STAT) & 0xf) == 0;
++			}
++			if (off) {
++				hg_g3d_pd_off = true;
++			} else {
++				hg_wr(hg_g3d_pmu, HG_PMU_G3D_CONF, 0xf);
++				for (unsigned i = 0; i < 1000 && (hg_rd(hg_g3d_pmu, HG_PMU_G3D_STAT) & 0xf) != 0xf; i++) {
++					delay(10);
++				}
++			}
++		}
++	}
++}
++
++static void
++hg_g3d_wake_locked(void)
++{
++	if (hg_g3d_pd_off) {
++		hg_wr(hg_g3d_pmu, HG_PMU_G3D_CONF, 0xf);
++		for (unsigned i = 0; i < 1000 && (hg_rd(hg_g3d_pmu, HG_PMU_G3D_STAT) & 0xf) != 0xf; i++) {
++			delay(10);
++		}
++		for (unsigned i = 0; i < 18; i++) {
++			hg_wr(hg_g3d_cmu, hg_cmu_g3d_regs[i], hg_cmu_g3d_saved[i]);
++		}
++		delay(50);
++		hg_g3d_pd_off = false;
++		hg_quirks();
++		hg_as_ok = false;
++		hg_cores_are_off = true;
++	}
++	if (hg_g3d_is_low) {
++		hg_g3d_dvfs_locked(false);
++	}
++	if (hg_cores_are_off) {
++		(void)hg_cores_on_all_quiet();
++	}
++}
++
+ /*
+  * After a job that faulted or never finished: hard-stop whatever is still
+  * on a slot (as kbase does), and if a slot stays ACTIVE, soft-reset the GPU
+@@ -1714,6 +1840,10 @@ hg_bringup(void)
+ 		return false;
+ 	}
+ 	hg_quirks();
++	for (unsigned i = 0; i < 256; i++) {
++		hg_id_cache[i] = hg_rd(hg_gpu, i * 4);
++	}
++	hg_id_cached = true;
+ 	hg_clock_report();
+ 	printf("HEROLTE GPU: config jm=%#x shader=%#x tiler=%#x l2_mmu=%#x\n",
+ 	    hg_rd(hg_gpu, 0xf00), hg_rd(hg_gpu, 0xf04), hg_rd(hg_gpu, 0xf08), hg_rd(hg_gpu, 0xf0c));
+@@ -1737,6 +1867,8 @@ hg_bringup(void)
+ 	hg_up_state = 1;
+ 	hg_shader_mask = all;
+ 	PE_parse_boot_argn("herogpu_pipe", &hg_pipe_on, sizeof(hg_pipe_on));
++	PE_parse_boot_argn("herogpu_pdidle", &hg_pdidle_on, sizeof(hg_pdidle_on));
++	PE_parse_boot_argn("herogpu_coreidle", &hg_coreidle_on, sizeof(hg_coreidle_on));
+ 	printf("HEROLTE GPU: up, cores %#x, user VA %#llx..%#llx, %u L3 tables\n", all,
+ 	    HGU_VA_BASE, HGU_VA_END, HGU_L3_MAX);
+ 	return true;
+@@ -2367,6 +2499,7 @@ hgp_draw_locked(int s, uint32_t off, uint32_t stride, uint32_t w, uint32_t h)
+ 	    w > 0x10000 || h > 0x10000) {
+ 		return false;
+ 	}
++	hg_g3d_wake_locked();
+ 	vm_offset_t scr = hgp_scr;
+ 	uint32_t fw = hgp_f32(w), fh = hgp_f32(h);
+ 	/* Keep the aspect: a frame taller than the panel's 16:9 (the iPhone
+@@ -2620,7 +2753,14 @@ herolte_gpu_reg(uint32_t off)
+ 	if (hg_up_state != 1 || off >= 0x1000 || (off & 3)) {
+ 		return 0;
+ 	}
+-	return hg_rd(hg_gpu, off);
++	if (hg_id_cached && off < 0x400) {
++		return hg_id_cache[off >> 2];
++	}
++	lck_mtx_lock(hg_mtx);
++	hg_g3d_wake_locked();
++	uint32_t v = hg_rd(hg_gpu, off);
++	lck_mtx_unlock(hg_mtx);
++	return v;
+ }
+ 
+ uint64_t
+@@ -2781,6 +2921,7 @@ herolte_gpu_submit(unsigned js, uint64_t jc, uint64_t *us)
+ 	lck_mtx_lock(hg_mtx);
+ 	uint32_t status = ~0u;
+ 	if (hg_up_state == 1) {
++		hg_g3d_wake_locked();
+ 		uint64_t start = mach_absolute_time();
+ 		hg_affinity = hg_rd(hg_gpu, SHADER_PRESENT_LO);
+ 		hg_job_va = jc;
+@@ -2810,6 +2951,7 @@ herolte_gpu_submit_batch(const uint64_t *pairs, unsigned count, uint64_t *us)
+ 	lck_mtx_lock(hg_mtx);
+ 	uint32_t status = ~0u;
+ 	if (hg_up_state == 1) {
++		hg_g3d_wake_locked();
+ 		uint64_t start = mach_absolute_time();
+ 		hg_affinity = hg_rd(hg_gpu, SHADER_PRESENT_LO);
+ 		hg_job_cpu = 0;
+@@ -2976,9 +3118,7 @@ hg_worker_thread(__unused void *arg, __unused wait_result_t wr)
+ 		lck_mtx_unlock(hg_q_mtx);
+ 
+ 		lck_mtx_lock(hg_mtx);
+-		if (hg_g3d_is_low) {
+-			hg_g3d_dvfs_locked(false);
+-		}
++		hg_g3d_wake_locked();
+ 		for (unsigned burst = 0; burst < 16; burst++) {
+ 			lck_mtx_lock(hg_q_mtx);
+ 			if (hg_q_done == hg_q_tail) {
+@@ -3411,6 +3551,50 @@ hc_go_low(void)
+ 	return true;
+ }
+ 
++static struct {
++	bool saved, low, broken;
++	vm_offset_t base;
++	uint32_t boot_div0;
++	uint8_t boot_volt, low_volt;
++} ha_ap;
++
++static void
++ha_apollo_go(bool want_low)
++{
++	extern bool herolte_apm_apollo_voltage(uint8_t value);
++	if (!ha_ap.saved || ha_ap.broken || ha_ap.low == want_low) {
++		return;
++	}
++	if (want_low) {
++		hg_wr(ha_ap.base, 0x400, (ha_ap.boot_div0 & ~0xfu) | 1u); /* /2 -> 533 MHz */
++		delay(20);
++		uint8_t set = 0;
++		bool ok = herolte_apm_apollo_voltage(ha_ap.low_volt);
++		delay(200);
++		if (!ok || !herolte_apm_pmic_read(0x1f, &set) || set != ha_ap.low_volt) {
++			printf("HEROLTE CPU: vdd_apollo %#x -> %#x failed (now %#x), restoring clock\n",
++			    ha_ap.boot_volt, ha_ap.low_volt, set);
++			(void)herolte_apm_apollo_voltage(ha_ap.boot_volt);
++			hg_wr(ha_ap.base, 0x400, ha_ap.boot_div0);
++			ha_ap.broken = true;
++			return;
++		}
++		ha_ap.low = true;
++	} else {
++		uint8_t set = 0;
++		bool ok = herolte_apm_apollo_voltage(ha_ap.boot_volt);
++		delay(200);
++		if (!ok || !herolte_apm_pmic_read(0x1f, &set) || set != ha_ap.boot_volt) {
++			printf("HEROLTE CPU: vdd_apollo restore %#x failed (now %#x)\n", ha_ap.boot_volt, set);
++			ha_ap.broken = true;
++			return;
++		}
++		hg_wr(ha_ap.base, 0x400, ha_ap.boot_div0);
++		delay(20);
++		ha_ap.low = false;
++	}
++}
++
+ static void
+ hg_cpu_up(void)
+ {
+@@ -3472,6 +3656,20 @@ hg_cpu_up(void)
+ 				printf("NOTEFE CPU: apollo div %#x = %#x\n", off, hg_rd(apollo, off));
+ 			}
+ 			printf("NOTEFE CPU: vdd_apollo BUCK3 ctrl %#x out %#x (%s; mV = 300 + 6.25 * out)\n", b3c, b3o, vr ? "read" : "not read");
++			uint32_t advfs = 1, alow_mv = 700;
++			PE_parse_boot_argn("heroapollo_dvfs", &advfs, sizeof(advfs));
++			PE_parse_boot_argn("heroapollo_mv", &alow_mv, sizeof(alow_mv));
++			uint32_t div0 = hg_rd(apollo, 0x400);
++			uint8_t lv = alow_mv >= 600 && alow_mv <= 850 ? (uint8_t)((alow_mv - 300u) * 4u / 25u) : 0x40u;
++			if (advfs && vr && (div0 & 0xfu) == 0 && b3o > lv && lv >= 0x30u) {
++				ha_ap.base = apollo;
++				ha_ap.boot_div0 = div0;
++				ha_ap.boot_volt = b3o;
++				ha_ap.low_volt = lv;
++				ha_ap.saved = true;
++				printf("HEROLTE CPU: Apollo screen-off DVFS ready (1066 MHz @ %#x <-> 533 MHz @ %#x)\n",
++				    ha_ap.boot_volt, ha_ap.low_volt);
++			}
+ 		}
+ 	}
+ 	/* the bootloader's numbers, for hc_go_low() */
+@@ -3751,25 +3949,29 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 				    rate == 4 ? hp_boot_mhz() : hc.mhz, screen_off ? "off" : "on", heat_step, top);
+ 			}
+ 		}
+-		if (g3d_dvfs && hg_g3d_dvfs_ok && hg_g3d_is_low && wake_boost && lck_mtx_try_lock(hg_mtx)) {
+-			hg_g3d_dvfs_locked(false);
++		ha_apollo_go(screen_off && !wake_boost);
++		if (g3d_dvfs && (hg_g3d_is_low || hg_cores_are_off || hg_g3d_pd_off) && wake_boost && lck_mtx_try_lock(hg_mtx)) {
++			hg_g3d_wake_locked();
+ 			lck_mtx_unlock(hg_mtx);
+ 		}
+-		if (g3d_dvfs && hg_g3d_dvfs_ok && !hg_g3d_is_low && !touch_boost) {
++		if (g3d_dvfs && !touch_boost) {
+ 			uint64_t last_j = __atomic_load_n(&hg_g3d_last_job_at, __ATOMIC_ACQUIRE);
+ 			uint64_t idle_ns = 0;
+ 			if (last_j != 0 && now > last_j) {
+ 				absolutetime_to_nanoseconds(now - last_j, &idle_ns);
+ 			}
+-			if ((screen_off || idle_ns >= 1000ull * NSEC_PER_MSEC) && lck_mtx_try_lock(hg_mtx)) {
++			bool need_idle = (hg_g3d_dvfs_ok && !hg_g3d_is_low) ||
++			    (hg_coreidle_on && hg_up_state == 1 && !hg_cores_are_off) ||
++			    (screen_off && hg_pdidle_on && hg_up_state == 1 && !hg_g3d_pd_off);
++			if (need_idle && (screen_off || idle_ns >= 1000ull * NSEC_PER_MSEC) && lck_mtx_try_lock(hg_mtx)) {
+ 				if (hg_q_done == hg_q_tail) {
+-					hg_g3d_dvfs_locked(true);
++					hg_g3d_idle_locked(screen_off);
+ 				}
+ 				lck_mtx_unlock(hg_mtx);
+ 			}
+ 		}
+ 		poll_ms = (screen_off && !wake_boost && (hc.broken || rate == 4) &&
+-		    (!g3d_dvfs || !hg_g3d_dvfs_ok || hg_g3d_is_low)) ? 1000u : 200u;
++		    (!g3d_dvfs || ((!hg_g3d_dvfs_ok || hg_g3d_is_low) && (!hg_pdidle_on || hg_g3d_pd_off || hg_up_state != 1)))) ? 1000u : 200u;
+ 		uint64_t since = 0;
+ 		absolutetime_to_nanoseconds(now - last_log, &since);
+ 		if (last_log == 0 || since > 60ull * NSEC_PER_SEC) {
+@@ -3814,7 +4016,10 @@ hg_thread(void *arg, __unused wait_result_t wr)
+ 		hg_msleep(1);
+ 	}
+ 	hg_msleep(55000);
++	lck_mtx_lock(hg_mtx);
++	hg_g3d_wake_locked();
+ 	hg_probe(pmu, "60s");
++	lck_mtx_unlock(hg_mtx);
+ 	{
+ 		/* What the bootloader left on vdd_g3d: register 0x26 (PMIC_G3D_OUT in Samsung's APM driver). Nothing is written. */
+ 		uint8_t out = 0;
+@@ -4583,6 +4788,76 @@ hg_dsim_dcs_short_param(vm_offset_t dsim, uint8_t reg, uint8_t val)
+ 	return false;
+ }
+ 
++static bool
++hg_dsim_dcs_short(vm_offset_t dsim, uint8_t cmd)
++{
++	hg_wr(dsim, 0x34, (1u << 28)); /* clear SFR_PH_FIFO_EMPTY */
++	hg_wr(dsim, 0x3c, 0x05u | ((uint32_t)cmd << 8)); /* DCS short write 0 params */
++	for (unsigned t = 0; t < 5000; t++) {
++		if (hg_rd(dsim, 0x34) & (1u << 28)) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static bool hg_disp_is_off;
++
++/*
++ * (0390) True display sleep on s6e3hf4_wqhd (hero2lte): send DCS DISPLAY_OFF (0x28)
++ * and mask DECON HW_TRIG so DECON/DSIM stop 60 Hz scanout while screen is off;
++ * reverse on wake with DISPLAY_ON (0x29) + unmask HW_TRIG. Boot-arg herodisp_off=0 disables.
++ */
++void herolte_disp_power(bool on);
++void
++herolte_disp_power(bool on)
++{
++	static int enabled = -1;
++	static vm_offset_t decon, dsim;
++	if (enabled < 0) {
++		uint32_t v = 1;
++		PE_parse_boot_argn("herodisp_off", &v, sizeof(v));
++		decon = ml_io_map(0x13960000u, 0x1000);
++		dsim = ml_io_map(0x13900000u, 0x1000);
++		bool dsc = decon && (hg_rd(decon, 0x230) & 0x11u) == 0x11u;
++		enabled = (v && dsc && decon && dsim) ? 1 : 0;
++	}
++	if (enabled != 1) {
++		return;
++	}
++	lck_mtx_lock(hg_disp_mtx);
++	if (on && hg_disp_is_off) {
++		bool ok = hg_dsim_dcs_short(dsim, 0x29u); /* DISPLAY_ON */
++		hg_wr(decon, 0x70, hg_rd(decon, 0x70) & ~(1u << 5)); /* unmask HW_TRIG */
++		hg_disp_is_off = false;
++		lck_mtx_unlock(hg_disp_mtx);
++		thread_wakeup((event_t)&hg_bright_ev);
++		if (!ok) {
++			printf("HEROLTE DISP: DISPLAY_ON DCS failed\n");
++		}
++		return;
++	}
++	if (!on && !hg_disp_is_off) {
++		for (unsigned t = 0; t < 2500 && (hg_rd(decon, 0x8c) & 0xffff) != 0; t++) {
++			delay(10);
++		}
++		hg_wr(decon, 0x70, hg_rd(decon, 0x70) | (1u << 5)); /* mask HW_TRIG */
++		for (unsigned t = 0; t < 2500 && (hg_rd(decon, 0x8c) & 0xffff) != 0; t++) {
++			delay(10);
++		}
++		delay(10);
++		bool ok = hg_dsim_dcs_short(dsim, 0x28u); /* DISPLAY_OFF */
++		hg_disp_is_off = true;
++		lck_mtx_unlock(hg_disp_mtx);
++		if (!ok) {
++			printf("HEROLTE DISP: DISPLAY_OFF DCS failed\n");
++		}
++		return;
++	}
++	lck_mtx_unlock(hg_disp_mtx);
++}
++
+ /*
+  * (0361) Hardware OLED brightness on Samsung s6e3hf4_wqhd (hero2lte) via MIPI DSI AOR (0xB1) +
+  * GAMMA_UPDATE (0xF7 0x03/0x00) during masked V-blank. Works seamlessly under true zero-copy VGR0
+@@ -4610,7 +4885,8 @@ hg_bright_thread(__unused void *arg, __unused wait_result_t wr)
+ 		uint32_t amax = hg_aor_max;
+ 		if (amax < 2400u) { amax = 2400u; }
+ 		if (amax > 2570u) { amax = 2570u; }
+-		if (want == applied && amax == applied_max) {
++		bool disp_off = __atomic_load_n(&hg_disp_is_off, __ATOMIC_ACQUIRE);
++		if (disp_off || (want == applied && amax == applied_max)) {
+ 			uint64_t deadline;
+ 			clock_interval_to_deadline(5000, NSEC_PER_MSEC, &deadline);
+ 			(void)assert_wait_deadline((event_t)&hg_bright_ev, THREAD_UNINT, deadline);
+@@ -4661,6 +4937,11 @@ hg_bright_thread(__unused void *arg, __unused wait_result_t wr)
+ 				break;
+ 			}
+ 		}
++		lck_mtx_lock(hg_disp_mtx);
++		if (hg_disp_is_off) {
++			lck_mtx_unlock(hg_disp_mtx);
++			continue;
++		}
+ 		uint32_t trig = hg_rd(decon, 0x70);
+ 		hg_wr(decon, 0x70, trig | (1u << 5));           /* brief ~250 us mask inside V-blank */
+ 		for (unsigned t = 0; t < 25000 && (hg_rd(decon, 0x8c) & 0xffff) != 0; t++) {
+@@ -4676,6 +4957,7 @@ hg_bright_thread(__unused void *arg, __unused wait_result_t wr)
+ 		    hg_dsim_dcs_long(dsim, key2_off, sizeof(key2_off));
+ 		delay(10);
+ 		hg_wr(decon, 0x70, trig);                       /* unmask HW_TRIG */
++		lck_mtx_unlock(hg_disp_mtx);
+ 		applied = next;
+ 		applied_max = amax;
+ 		if (++logged <= 25 || !ok) {
+@@ -4887,6 +5169,40 @@ hg_bus_thread(__unused void *arg, __unused wait_result_t wr)
+ 			printf("HEROLTE BUS: MIF0 mux %#x bus %#x aclk %#x\n", hg_rd(cmu, 0x200), hg_rd(cmu, 0x204), hg_rd(cmu, 0x208));
+ 		}
+ 	}
++	/*
++	 * (0390) Power down unused ISP/MFC blocks left on by S-Boot (pd-isp1, pd-isp0, pd-mfc).
++	 * Camera.app uses only cam0/cam1, so cam0/cam1 remain untouched. Boot-arg heropd_idle=0 skips.
++	 */
++	uint32_t pd_idle = 1;
++	PE_parse_boot_argn("heropd_idle", &pd_idle, sizeof(pd_idle));
++	if (pd_idle) {
++		vm_offset_t pmu = ml_io_map(0x105c4000u, 0x1000);
++		if (pmu) {
++			static const struct { const char *name; uint32_t off; } unused[] = {
++				{ "pd-mfc",  0x180u },
++				{ "pd-isp1", 0x160u },
++				{ "pd-isp0", 0x140u },
++			};
++			for (unsigned i = 0; i < sizeof(unused) / sizeof(unused[0]); i++) {
++				uint32_t st = hg_rd(pmu, unused[i].off + 4u);
++				if ((st & 0xfu) == 0) {
++					continue;
++				}
++				hg_wr(pmu, unused[i].off, 0u);
++				bool off = false;
++				for (unsigned t = 0; t < 1000 && !off; t++) {
++					delay(10);
++					off = (hg_rd(pmu, unused[i].off + 4u) & 0xfu) == 0;
++				}
++				if (!off) {
++					hg_wr(pmu, unused[i].off, 0xfu);
++				}
++				printf("HEROLTE POWER: %s %s (status %#x)\n", unused[i].name,
++				    off ? "powered off" : "did not power off (restored)",
++				    hg_rd(pmu, unused[i].off + 4u));
++			}
++		}
++	}
+ }
+ 
+ /*
+diff --git a/bsd/dev/herolte_touch.c b/bsd/dev/herolte_touch.c
+index 7a9eff8..98a14bb 100644
+--- a/bsd/dev/herolte_touch.c
++++ b/bsd/dev/herolte_touch.c
+@@ -505,6 +505,14 @@ herolte_apm_g3d_voltage(uint8_t value)
+ 	return apm_ready && apm_pmic_write(0x26, value);
+ }
+ 
++/* For herolte_gpu.c: vdd_apollo only (BUCK3, 0x1f). Refused until the touch thread has started the APM. */
++bool herolte_apm_apollo_voltage(uint8_t value);
++bool
++herolte_apm_apollo_voltage(uint8_t value)
++{
++	return apm_ready && apm_pmic_write(0x1f, value);
++}
++
+ /* Switch on tsp_io (LDO32) then tsp_avdd (LDO33) via the APM. */
+ static bool
+ apm_touch_power_on(void)
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index f4cf4b1..154033d 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -76,6 +76,7 @@ extern "C" void herolte_gpu_pin_little(int cpu);
+ extern "C" void herolte_wake_boost(void);
+ extern "C" void herolte_fb_wake(void);
+ extern "C" void herolte_touch_wake(void);
++extern "C" void herolte_disp_power(bool on);
+ #define SWEET_FB_GPU_MAX_PAGES 4096     /* one 16 MiB GPU slot (fits 1440x2560) */
+ /* Two panel buffers (herofb2): the Mali draws into the one not shown; the CPU writes only the first, shown first. */
+ extern "C" bool herolte_fb_two_buffers(void);
+@@ -880,6 +881,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			bzero((void *)fb->fPixels, (size_t)fb->fHeight * fb->fRowBytes);
+ 			__asm__ volatile ("dsb sy" ::: "memory");
+ 		}
++		if (step == 7) {
++			herolte_disp_power(false);
++		}
+ 		if (step >= 12) {
+ 			/* Stop VSync timer while screen is off; wakeVsync() re-arms it on screen-on. */
+ 			fb->fVsyncNext = 0;
+@@ -1806,6 +1810,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 					mach_timer_coalescing_enabled = sweetfb_boot_tcoal ? TRUE : FALSE;
+ 				}
+ 				herolte_wake_boost();
++				herolte_disp_power(true);
+ 				herolte_fb_wake();
+ 				herolte_touch_wake();
+ 				fFB->wakeVsync();
