@@ -1,0 +1,437 @@
+diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
+index a24ea1f..e11623a 100644
+--- a/bsd/dev/herolte_battery.c
++++ b/bsd/dev/herolte_battery.c
+@@ -313,6 +313,8 @@ herolte_chg_poll(bool *external, bool *charging, bool *full)
+ 	}
+ 	unsigned dtls = d1 & 0x0fu;
+ 	*external = ((d0 >> 5) & 3u) == 3u;
++	extern volatile uint32_t herolte_usb_cable;
++	__atomic_store_n(&herolte_usb_cable, *external ? 1u : 0u, __ATOMIC_RELEASE);
+ 	*charging = *external && dtls <= 3u;
+ 	*full = *external && dtls == 4u;
+ 	static unsigned logged;
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 019048a..ae3a934 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -3669,6 +3669,72 @@ SYSCTL_UINT(_kern, OID_AUTO, herolte_mif_dvfs, CTLFLAG_RW | CTLFLAG_LOCKED, &hm_
+     "Screen-off MIF LPDDR4 DVFS: 0=off, 1=clocks only, 2=clocks+vdd_mif");
+ SYSCTL_UINT(_kern, OID_AUTO, herolte_mif_mhz, CTLFLAG_RW | CTLFLAG_LOCKED, &hm_mif_target_mhz, 0,
+     "Screen-off MIF target frequency in MHz (528 or 936)");
++extern uint32_t herolte_wifi_ps;
++SYSCTL_UINT(_kern, OID_AUTO, herolte_wifi_ps, CTLFLAG_RW | CTLFLAG_LOCKED, &herolte_wifi_ps, 0,
++    "Screen-off BCM4359 Wi-Fi deep PS (DTIM=3, ARP/ND offload, suppress background scans)");
++static uint32_t hg_pcie_l1ss_mode = 2; /* 0=off, 1=screen-off L1, 2=screen-off L1+L1.2, 3=always L1+L1.2 */
++SYSCTL_UINT(_kern, OID_AUTO, herolte_pcie_l1ss, CTLFLAG_RW | CTLFLAG_LOCKED, &hg_pcie_l1ss_mode, 0,
++    "Exynos 8890 Wi-Fi PCIe ASPM L1/L1.2: 0=off, 1=screen-off L1, 2=screen-off L1+L1.2, 3=always");
++static uint32_t hg_disp_sleep_mode = 2; /* 0=0x28/0x29 only, 1=+ULPS+DISP_PLL off, 2=+SLEEP_IN(0x10/0x11) */
++SYSCTL_UINT(_kern, OID_AUTO, herolte_disp_sleep, CTLFLAG_RW | CTLFLAG_LOCKED, &hg_disp_sleep_mode, 0,
++    "S6E3HF4 screen-off display sleep: 0=0x28 only, 1=+ULPS+DISP_PLL off, 2=+SLEEP_IN(0x10)");
++volatile uint32_t herolte_usb_cable = 1;
++
++static struct {
++	bool ready;
++	uint32_t active;
++	vm_offset_t elbi, dbi, cfg;
++} hg_pcie;
++
++static void
++hg_pcie_set_l1ss(bool screen_off)
++{
++	if (!__atomic_load_n(&hg_pcie.ready, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	uint32_t mode = __atomic_load_n(&hg_pcie_l1ss_mode, __ATOMIC_ACQUIRE);
++	uint32_t want = (mode == 3u) ? 2u : (screen_off ? (mode > 2u ? 2u : mode) : 0u);
++	if (hg_pcie.active == want) {
++		return;
++	}
++	vm_offset_t elbi = hg_pcie.elbi, dbi = hg_pcie.dbi, cfg = hg_pcie.cfg;
++	if (want == 0u) {
++		/* Disable ASPM first, then L1SS (exact Samsung exynos_pcie_set_l1ss(0) order). */
++		hg_wr(cfg, 0xbcu, hg_rd(cfg, 0xbcu) & ~3u);
++		hg_wr(dbi, 0x80u, hg_rd(dbi, 0x80u) & ~3u);
++		hg_wr(cfg, 0x248u, hg_rd(cfg, 0x248u) & ~0xfu);
++		hg_wr(dbi, 0x158u, hg_rd(dbi, 0x158u) & ~0xfu);
++		hg_pcie.active = 0u;
++	} else {
++		/* Disable ASPM while reconfiguring L1SS (Samsung dw_pcie_config_l1ss / exynos_pcie_set_l1ss). */
++		hg_wr(cfg, 0xbcu, hg_rd(cfg, 0xbcu) & ~3u);
++		hg_wr(dbi, 0x80u, hg_rd(dbi, 0x80u) & ~3u);
++		if (want >= 2u) {
++			hg_wr(elbi, 0x0cu, hg_rd(elbi, 0x0cu) | 0x40000000u);
++			hg_wr(cfg, 0x24cu, 0x69u);
++			hg_wr(cfg, 0x1b4u, 0x10031003u);
++			hg_wr(cfg, 0xd4u, hg_rd(cfg, 0xd4u) | 0x400u);
++			hg_wr(dbi, 0x15cu, 0x69u);
++			hg_wr(dbi, 0x98u, 0x400u);
++			hg_wr(dbi, 0x158u, hg_rd(dbi, 0x158u) | 0x200fu);
++			hg_wr(cfg, 0x248u, hg_rd(cfg, 0x248u) | 0xa0fu);
++		} else {
++			hg_wr(cfg, 0x248u, hg_rd(cfg, 0x248u) & ~0xfu);
++			hg_wr(dbi, 0x158u, hg_rd(dbi, 0x158u) & ~0xfu);
++		}
++		hg_wr(dbi, 0x80u, (hg_rd(dbi, 0x80u) & ~3u) | 0x42u);
++		hg_wr(cfg, 0xbcu, (hg_rd(cfg, 0xbcu) & ~3u) | 0x142u);
++		hg_pcie.active = want;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	static uint32_t pcie_logs;
++	if (pcie_logs < 12u) {
++		pcie_logs++;
++		printf("HEROLTE PCIE: L1SS -> %u (ltssm=%#x dbi80=%#x dbi158=%#x cfgbc=%#x cfg248=%#x)\n",
++		    hg_pcie.active, hg_rd(elbi, 0x74u) & 0x1fu, hg_rd(dbi, 0x80u), hg_rd(dbi, 0x158u),
++		    hg_rd(cfg, 0xbcu), hg_rd(cfg, 0x248u));
++	}
++}
+ 
+ static struct {
+ 	bool saved, low, broken, volt_down;
+@@ -4824,6 +4890,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 		if (!screen_off || wake_boost) {
+ 			hb_bus_go(false);
+ 			hm_mif_go(false);
++			hg_pcie_set_l1ss(false);
+ 		}
+ 		if (mngs_off_mask != 0 && (!screen_off || wake_boost)) {
+ 			extern kern_return_t processor_start(struct processor *);
+@@ -4917,6 +4984,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			extern void herolte_c2_sample_pmu(void);
+ 			hm_mif_go(true);
+ 			hb_bus_go(true);
++			hg_pcie_set_l1ss(true);
+ 			herolte_c2_sample_pmu();
+ 		}
+ 		poll_ms = (screen_off && !wake_boost && (hc.broken || rate == 4) &&
+@@ -4928,9 +4996,10 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			    uint64_t res_ms_out[4], uint32_t pmu_off_out[4], int32_t *last_rc_out);
+ 			last_log = now;
+ 			int b = herolte_fg_temp_dc;
+-			printf("HEROLTE POWER: SoC %d C (big %d, little %d, GPU %d, ISP %d; most %d), battery reg %d.%u C, Mongoose %s, bus %s, mif %u, screen %s, "
++			uint32_t ltssm = __atomic_load_n(&hg_pcie.ready, __ATOMIC_ACQUIRE) ? (hg_rd(hg_pcie.elbi, 0x74u) & 0x1fu) : 0u;
++			printf("HEROLTE POWER: SoC %d C (big %d, little %d, GPU %d, ISP %d; most %d), battery reg %d.%u C, Mongoose %s, bus %s, mif %u, pcie %#x, screen %s, "
+ 			    "switches %u\n", top, c[0], c[1], c[2], c[3], seen_max, b / 10, (unsigned)(b < 0 ? -b : b) % 10,
+-			    hc.high ? "up" : "down", hb_bus.low ? "low" : "boot", hm_mif.cur_mhz ? hm_mif.cur_mhz : 1794u, off ? "off" : "on", gov_switches);
++			    hc.high ? "up" : "down", hb_bus.low ? "low" : "boot", hm_mif.cur_mhz ? hm_mif.cur_mhz : 1794u, ltssm, off ? "off" : "on", gov_switches);
+ 			uint64_t c2e[4], c2r[4], c2a[4], c2ms[4];
+ 			uint32_t c2p[4];
+ 			int32_t c2rc = 0;
+@@ -5763,23 +5832,30 @@ hg_dsim_dcs_short(vm_offset_t dsim, uint8_t cmd)
+ }
+ 
+ static bool hg_disp_is_off;
++static bool hg_disp_slpin_done;
++static bool hg_disp_ulps_done;
++static bool hg_disp_pll_off;
++static volatile uint32_t hg_bright_gen;
+ 
+ /*
+- * (0390) True display sleep on s6e3hf4_wqhd (hero2lte): send DCS DISPLAY_OFF (0x28)
+- * and mask DECON HW_TRIG so DECON/DSIM stop 60 Hz scanout while screen is off;
+- * reverse on wake with DISPLAY_ON (0x29) + unmask HW_TRIG. Boot-arg herodisp_off=0 disables.
++ * (0390/0397) Deep display sleep on s6e3hf4_wqhd (hero2lte):
++ *   herodisp_sleep=0: DCS DISPLAY_OFF (0x28) + HW_TRIG mask only
++ *   herodisp_sleep=1: + MIPI DSIM ULPS (0x1390001c) + DISP_PLL power-down (0x13ad0100/200)
++ *   herodisp_sleep=2: + DCS SLEEP_IN (0x10) / SLEEP_OUT (0x11) + S6E3HF4 TE & AOR restore (default)
+  */
+ void herolte_disp_power(bool on);
+ void
+ herolte_disp_power(bool on)
+ {
+ 	static int enabled = -1;
+-	static vm_offset_t decon, dsim;
++	static vm_offset_t decon, dsim, disp0;
+ 	if (enabled < 0) {
+ 		uint32_t v = 1;
+ 		PE_parse_boot_argn("herodisp_off", &v, sizeof(v));
++		PE_parse_boot_argn("herodisp_sleep", &hg_disp_sleep_mode, sizeof(hg_disp_sleep_mode));
+ 		decon = ml_io_map(0x13960000u, 0x1000);
+ 		dsim = ml_io_map(0x13900000u, 0x1000);
++		disp0 = ml_io_map(0x13ad0000u, 0x1000);
+ 		bool dsc = decon && (hg_rd(decon, 0x230) & 0x11u) == 0x11u;
+ 		enabled = (v && dsc && decon && dsim) ? 1 : 0;
+ 	}
+@@ -5788,6 +5864,50 @@ herolte_disp_power(bool on)
+ 	}
+ 	lck_mtx_lock(hg_disp_mtx);
+ 	if (on && hg_disp_is_off) {
++		if (hg_disp_pll_off && disp0) {
++			hg_wr(disp0, 0x100u, hg_rd(disp0, 0x100u) | (1u << 31));
++			for (unsigned t = 0; t < 2000u && !(hg_rd(disp0, 0x100u) & (1u << 29)); t++) {
++				delay(1);
++			}
++			hg_wr(disp0, 0x200u, hg_rd(disp0, 0x200u) | (1u << 12));
++			hg_disp_pll_off = false;
++		}
++		if (hg_disp_ulps_done) {
++			/* Samsung dsim_reg_set_ulps(0): TXULPSEXIT | TXULPSCLKEXIT */
++			hg_wr(dsim, 0x1cu, (hg_rd(dsim, 0x1cu) & ~0x5u) | 0x5u);
++			for (unsigned t = 0; t < 1000u; t++) {
++				uint32_t st = hg_rd(dsim, 0x08u);
++				if (((st >> 4) & 0xfu) == 0u && !(st & (1u << 9))) {
++					break;
++				}
++				delay(10);
++			}
++			delay(1000);
++			hg_wr(dsim, 0x1cu, hg_rd(dsim, 0x1cu) & ~0xfu);
++			hg_disp_ulps_done = false;
++		}
++		if (hg_disp_slpin_done) {
++			bool s_ok = hg_dsim_dcs_short(dsim, 0x11u); /* SLEEP_OUT */
++			hg_msleep(120);
++			static const uint8_t key2_on[]  = { 0xf0u, 0x5au, 0x5au };
++			static const uint8_t key3_on[]  = { 0xfcu, 0x5au, 0x5au };
++			static const uint8_t te_ed[]    = { 0xedu, 0x44u };
++			static const uint8_t te_start[] = { 0xb9u, 0x01u, 0x09u, 0xffu, 0x00u, 0x09u };
++			static const uint8_t key3_off[] = { 0xfcu, 0xa5u, 0xa5u };
++			static const uint8_t key2_off[] = { 0xf0u, 0xa5u, 0xa5u };
++			(void)hg_dsim_dcs_long(dsim, key2_on, sizeof(key2_on));
++			(void)hg_dsim_dcs_long(dsim, key3_on, sizeof(key3_on));
++			(void)hg_dsim_dcs_short(dsim, 0x35u); /* TE_ON */
++			(void)hg_dsim_dcs_long(dsim, te_ed, sizeof(te_ed));
++			(void)hg_dsim_dcs_long(dsim, te_start, sizeof(te_start));
++			(void)hg_dsim_dcs_long(dsim, key3_off, sizeof(key3_off));
++			(void)hg_dsim_dcs_long(dsim, key2_off, sizeof(key2_off));
++			hg_disp_slpin_done = false;
++			__atomic_add_fetch(&hg_bright_gen, 1u, __ATOMIC_RELEASE);
++			if (!s_ok) {
++				printf("HEROLTE DISP: SLEEP_OUT DCS failed\n");
++			}
++		}
+ 		bool ok = hg_dsim_dcs_short(dsim, 0x29u); /* DISPLAY_ON */
+ 		hg_wr(decon, 0x70, hg_rd(decon, 0x70) & ~(1u << 5)); /* unmask HW_TRIG */
+ 		hg_disp_is_off = false;
+@@ -5799,6 +5919,7 @@ herolte_disp_power(bool on)
+ 		return;
+ 	}
+ 	if (!on && !hg_disp_is_off) {
++		uint32_t dmode = __atomic_load_n(&hg_disp_sleep_mode, __ATOMIC_ACQUIRE);
+ 		for (unsigned t = 0; t < 2500 && (hg_rd(decon, 0x8c) & 0xffff) != 0; t++) {
+ 			delay(10);
+ 		}
+@@ -5808,6 +5929,38 @@ herolte_disp_power(bool on)
+ 		}
+ 		delay(10);
+ 		bool ok = hg_dsim_dcs_short(dsim, 0x28u); /* DISPLAY_OFF */
++		if (dmode >= 2u) {
++			if (hg_dsim_dcs_short(dsim, 0x10u)) { /* SLEEP_IN */
++				hg_msleep(120);
++				hg_disp_slpin_done = true;
++			}
++		}
++		if (dmode >= 1u) {
++			/* Samsung dsim_reg_set_ulps(1): TXULPSDAT | TXULPSCLK */
++			hg_wr(dsim, 0x1cu, (hg_rd(dsim, 0x1cu) & ~0xau) | 0xau);
++			bool u_ok = false;
++			for (unsigned t = 0; t < 1000u; t++) {
++				uint32_t st = hg_rd(dsim, 0x08u);
++				if (((st >> 4) & 0xfu) == 0xfu && (st & (1u << 9))) {
++					u_ok = true;
++					break;
++				}
++				delay(10);
++			}
++			hg_disp_ulps_done = true;
++			if (disp0 && (hg_rd(disp0, 0x200u) & (1u << 12))) {
++				hg_wr(disp0, 0x200u, hg_rd(disp0, 0x200u) & ~(1u << 12));
++				hg_wr(disp0, 0x100u, hg_rd(disp0, 0x100u) & ~(1u << 31));
++				hg_disp_pll_off = true;
++			}
++			static uint32_t sleep_logs;
++			if (sleep_logs < 8u) {
++				sleep_logs++;
++				printf("HEROLTE DISP: deep sleep (slpin=%u ulps=%u pll_off=%u dsim08=%#x)\n",
++				    hg_disp_slpin_done ? 1u : 0u, u_ok ? 1u : 0u,
++				    hg_disp_pll_off ? 1u : 0u, hg_rd(dsim, 0x08u));
++			}
++		}
+ 		hg_disp_is_off = true;
+ 		lck_mtx_unlock(hg_disp_mtx);
+ 		if (!ok) {
+@@ -5839,14 +5992,15 @@ hg_bright_thread(__unused void *arg, __unused wait_result_t wr)
+ 	}
+ 	hg_hwbl_active = true;
+ 	printf("HEROLTE HWBL: hardware OLED AOR brightness active (%s)\n", dsc ? "s6e3hf4" : "generic");
+-	uint32_t applied = 255u, applied_max = 0, logged = 0;
++	uint32_t applied = 255u, applied_max = 0, applied_gen = 0, logged = 0;
+ 	for (;;) {
+ 		uint32_t want = notefe_bright_level;
+ 		uint32_t amax = hg_aor_max;
++		uint32_t gen = __atomic_load_n(&hg_bright_gen, __ATOMIC_ACQUIRE);
+ 		if (amax < 2400u) { amax = 2400u; }
+ 		if (amax > 2570u) { amax = 2570u; }
+ 		bool disp_off = __atomic_load_n(&hg_disp_is_off, __ATOMIC_ACQUIRE);
+-		if (disp_off || (want == applied && amax == applied_max)) {
++		if (disp_off || (want == applied && amax == applied_max && gen == applied_gen)) {
+ 			uint64_t deadline;
+ 			clock_interval_to_deadline(5000, NSEC_PER_MSEC, &deadline);
+ 			(void)assert_wait_deadline((event_t)&hg_bright_ev, THREAD_UNINT, deadline);
+@@ -5920,6 +6074,7 @@ hg_bright_thread(__unused void *arg, __unused wait_result_t wr)
+ 		lck_mtx_unlock(hg_disp_mtx);
+ 		applied = next;
+ 		applied_max = amax;
++		applied_gen = gen;
+ 		if (++logged <= 25 || !ok) {
+ 			printf("HEROLTE HWBL: level %u -> AOR off=%u (0x%02x 0x%02x): %s\n",
+ 			    next, off, aor[1], aor[2], ok ? "ok" : "FAIL");
+@@ -6162,6 +6317,9 @@ hg_bus_thread(__unused void *arg, __unused wait_result_t wr)
+ 				    off ? "powered off" : "did not power off (restored)",
+ 				    hg_rd(pmu, unused[i].off + 4u));
+ 			}
++			printf("HEROLTE POWER: remaining PDs aud=%#x cam0=%#x cam1=%#x disp0=%#x disp1=%#x g3d=%#x\n",
++			    hg_rd(pmu, 0x004u), hg_rd(pmu, 0x024u), hg_rd(pmu, 0x0a4u),
++			    hg_rd(pmu, 0x1c4u), hg_rd(pmu, 0x1a4u), hg_rd(pmu, 0x064u));
+ 		}
+ 	}
+ }
+@@ -6866,6 +7024,14 @@ hg_wifi_thread(__unused void *arg, __unused wait_result_t wr)
+ 	printf("HEROLTE WIFI: bar0 %#x bar2 %#x command %#x window %#x\n", hg_rd(cfg, 0x10), hg_rd(cfg, 0x18), hg_rd(cfg, 0x04), hg_rd(cfg, 0x80));
+ 	hw_step("the firmware");
+ 	herolte_wifi_firmware(cfg);
++	PE_parse_boot_argn("heropcie_l1ss", &hg_pcie_l1ss_mode, sizeof(hg_pcie_l1ss_mode));
++	hg_pcie.elbi = elbi;
++	hg_pcie.dbi = dbi;
++	hg_pcie.cfg = cfg;
++	__atomic_store_n(&hg_pcie.ready, true, __ATOMIC_RELEASE);
++	printf("HEROLTE PCIE: L1SS ready (mode=%u, ltssm=%#x elbi0c=%#x dbi80=%#x dbi158=%#x cfgbc=%#x cfg248=%#x)\n",
++	    hg_pcie_l1ss_mode, hg_rd(elbi, 0x74u) & 0x1fu, hg_rd(elbi, 0x0cu),
++	    hg_rd(dbi, 0x80u), hg_rd(dbi, 0x158u), hg_rd(cfg, 0xbcu), hg_rd(cfg, 0x248u));
+ }
+ 
+ static void
+diff --git a/bsd/dev/herolte_wifi.c b/bsd/dev/herolte_wifi.c
+index 4bf64c2..b5747a2 100644
+--- a/bsd/dev/herolte_wifi.c
++++ b/bsd/dev/herolte_wifi.c
+@@ -1700,11 +1700,16 @@ static struct hakios_sta_ops hw_sta_ops = {
+  * (and the group key's renewals), en0's frames out. A link that goes and does not come back in 10 s (the firmware joins
+  * again by itself after a deauthentication) is said to be lost: wifid joins again.
+  */
++uint32_t herolte_wifi_ps = 1;
++
+ static void
+ hw_service(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	uint64_t down_since = 0;
+ 	unsigned quiet = 0;
++	bool ps_deep = false;
++	bool ps_logged = false;
++	PE_parse_boot_argn("herowifi_ps", &herolte_wifi_ps, sizeof(herolte_wifi_ps));
+ 	for (;;) {
+ 		bool lost = false;
+ 		lck_mtx_lock(&hw_lock);
+@@ -1748,18 +1753,52 @@ hw_service(__unused void *arg, __unused wait_result_t wr)
+ 		bool moving = hw_rx_frames + hw_tx_next != before || hw_txq_out != hw_txq_in;
+ 		bool settled = hw_phase == HAKIOS_STA_JOINED || hw_phase == HAKIOS_STA_IDLE || hw_phase == HAKIOS_STA_OFF;
+ 		quiet = moving ? 0 : quiet + 1;
++		bool screen_off = false;
++		bool deep_screen_off = false;
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++		{
++			extern volatile uint64_t herolte_screen_off_at;
++			uint64_t off_at = __atomic_load_n(&herolte_screen_off_at, __ATOMIC_ACQUIRE);
++			screen_off = off_at != 0;
++			if (screen_off) {
++				uint64_t now_ps = mach_absolute_time(), ns_ps = 0;
++				if (now_ps > off_at) {
++					absolutetime_to_nanoseconds(now_ps - off_at, &ns_ps);
++				}
++				deep_screen_off = ns_ps >= 3ull * NSEC_PER_SEC;
++			}
++		}
++#endif
++		bool want_deep = deep_screen_off && __atomic_load_n(&herolte_wifi_ps, __ATOMIC_ACQUIRE) != 0 &&
++		    hw_phase == HAKIOS_STA_JOINED && hw_link;
++		if (want_deep && !ps_deep) {
++			int e1 = hw_setint("bcn_li_dtim", 3);
++			int e2 = hw_setint("pm2_sleep_ret", 20);
++			int e3 = hw_setint("arpoe", 1);
++			int e4 = hw_setint("arp_ol", 0xf);
++			int e5 = hw_setint("ndoe", 1);
++			int e6 = hw_setint("roam_off", 1);
++			ps_deep = true;
++			if (!ps_logged) {
++				ps_logged = true;
++				printf("HEROLTE WIFI: screen-off deep PS (dtim3=%d pm2_20=%d arpoe=%d arpol=%d ndoe=%d roam=%d)\n",
++				    e1, e2, e3, e4, e5, e6);
++			}
++		} else if (!want_deep && ps_deep) {
++			if (hw_phase == HAKIOS_STA_JOINED) {
++				(void)hw_setint("bcn_li_dtim", 0);
++				(void)hw_setint("pm2_sleep_ret", 200);
++				(void)hw_setint("roam_off", 0);
++			}
++			ps_deep = false;
++		}
+ 		lck_mtx_unlock(&hw_lock);
+ 		if (lost) {
+ 			hakios_sta_lost(ECONNRESET);
+ 		}
+-		/* 1 ms while frames move, 5 for a second after, then 20 (50 on screen off, woken on TX) */
+-		bool screen_off = false;
+-#if defined(ARM64_BOARD_CONFIG_HEROLTE)
+-		extern volatile uint64_t herolte_screen_off_at;
+-		screen_off = __atomic_load_n(&herolte_screen_off_at, __ATOMIC_ACQUIRE) != 0;
+-#endif
++		/* 1 ms while frames move, 5 for a second after, then 20 (250 on screen off, woken on TX) */
+ 		if (!moving && quiet >= 200 && settled && screen_off) {
+-			assert_wait_timeout((event_t)&hw_service_ev, THREAD_UNINT, 50, NSEC_PER_MSEC);
++			assert_wait_timeout((event_t)&hw_service_ev, THREAD_UNINT, 250, NSEC_PER_MSEC);
+ 			lck_mtx_lock(&hw_txq_lock);
+ 			bool have_tx = hw_txq_out != hw_txq_in;
+ 			lck_mtx_unlock(&hw_txq_lock);
+diff --git a/bsd/dev/sweet_apple80211.c b/bsd/dev/sweet_apple80211.c
+index f08af90..cdc8033 100644
+--- a/bsd/dev/sweet_apple80211.c
++++ b/bsd/dev/sweet_apple80211.c
+@@ -547,6 +547,20 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
+ 	if (!hakios_sta_present()) {
+ 		return EBUSY;                   /* (the radio is still being brought up: the framework tries again) */
+ 	}
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	{
++		extern volatile uint64_t herolte_screen_off_at;
++		extern uint32_t herolte_wifi_ps;
++		if (__atomic_load_n(&herolte_wifi_ps, __ATOMIC_ACQUIRE) != 0 &&
++		    __atomic_load_n(&herolte_screen_off_at, __ATOMIC_ACQUIRE) != 0) {
++			struct hakios_sta_state st;
++			hakios_sta_state(&st);
++			if (st.phase == HAKIOS_STA_JOINED) {
++				return EBUSY;
++			}
++		}
++	}
++#endif
+ 	asked = kalloc_data(sizeof(*asked), Z_WAITOK);
+ 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
+ 	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, sizeof(*asked))) != 0) {
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 00f9604..445ced8 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -898,6 +898,10 @@ static void
+ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	uint32_t ticks = 0, idle_ticks = 0;
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	extern volatile uint64_t herolte_screen_off_at;
++	extern volatile uint32_t herolte_usb_cable;
++#endif
+ 	for (;;) {
+ 		uint32_t count = dwc_rd(GEVNTCOUNT) & 0xffff;
+ 		if (count) {
+@@ -924,10 +928,9 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ 		if (idle_ticks >= 50) {
+ 			ms = !ud.configured ? 50 : 5;
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+-			extern volatile uint64_t herolte_screen_off_at;
+-			if (ud.configured && idle_ticks >= 200 &&
++			if (idle_ticks >= 200 &&
+ 			    __atomic_load_n(&herolte_screen_off_at, __ATOMIC_ACQUIRE) != 0) {
+-				ms = 15;
++				ms = __atomic_load_n(&herolte_usb_cable, __ATOMIC_ACQUIRE) ? 15 : 250;
+ 			}
+ #endif
+ 		}
