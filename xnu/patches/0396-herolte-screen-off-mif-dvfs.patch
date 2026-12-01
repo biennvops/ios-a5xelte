@@ -1,0 +1,615 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 42869ff..76b9557 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -3644,18 +3644,31 @@ static const struct {
+ };
+ #define HB_NINT_CLKS (sizeof(hb_int_clks) / sizeof(hb_int_clks[0]))
+ 
++#define HG_ECT_PA   0xa0000000u
++#define HG_ECT_SIZE 0x19000u
++static uint32_t hg_ect_words[HG_ECT_SIZE / 4u];
++static uint32_t hg_ect_len;
++static bool hg_ect_ok;
++
+ static uint32_t hb_bus_mode = 2;
+ SYSCTL_UINT(_kern, OID_AUTO, herolte_bus_dvfs, CTLFLAG_RW | CTLFLAG_LOCKED, &hb_bus_mode, 0,
+     "Screen-off INT/BUS DVFS: 0=off, 1=clocks only, 2=clocks+vdd_int");
+ extern uint32_t herolte_c2_mode;
+ extern uint32_t herolte_c2_mask;
+ extern uint32_t herolte_c2_min_us;
++extern volatile uint32_t herolte_c2_inhibit;
+ SYSCTL_UINT(_kern, OID_AUTO, herolte_c2, CTLFLAG_RW | CTLFLAG_LOCKED, &herolte_c2_mode, 0,
+     "Apollo PSCI CPU_SUSPEND C2 mode: 0=off, 1=screen-off, 2=always");
+ SYSCTL_UINT(_kern, OID_AUTO, herolte_c2_mask, CTLFLAG_RW | CTLFLAG_LOCKED, &herolte_c2_mask, 0,
+     "Apollo PSCI C2 CPU bitmask (0x0e=cpu1..3, 0x0f=cpu0..3)");
+ SYSCTL_UINT(_kern, OID_AUTO, herolte_c2_min_us, CTLFLAG_RW | CTLFLAG_LOCKED, &herolte_c2_min_us, 0,
+     "Apollo PSCI C2 min idle residency in us");
++static uint32_t hm_mif_mode = 0;        /* 0=off (safe default until verified live), 1=clk-only, 2=clk+BUCK1 */
++static uint32_t hm_mif_target_mhz = 936; /* 936 (BUS3_PLL/2, DLL ON) or 528 (BUS0_PLL/2, DLL+ODT OFF) */
++SYSCTL_UINT(_kern, OID_AUTO, herolte_mif_dvfs, CTLFLAG_RW | CTLFLAG_LOCKED, &hm_mif_mode, 0,
++    "Screen-off MIF LPDDR4 DVFS: 0=off, 1=clocks only, 2=clocks+vdd_mif");
++SYSCTL_UINT(_kern, OID_AUTO, herolte_mif_mhz, CTLFLAG_RW | CTLFLAG_LOCKED, &hm_mif_target_mhz, 0,
++    "Screen-off MIF target frequency in MHz (936 or 528)");
+ 
+ static struct {
+ 	bool saved, low, broken, volt_down;
+@@ -3791,6 +3804,488 @@ hb_bus_go(bool want_low)
+ 	}
+ }
+ 
++/*
++ * (0396) Exynos 8890 screen-off MIF LPDDR4 downclocking via ECT TIMING + GEN/PSCDC +
++ * hardware PSCDC sequencer (CMU_TOP 0x10571000..0x1030) + 4-channel DMC/PHY broadcast
++ * (0x10520000) + S2MPS16 BUCK1 (vdd_mif, reg 0x1b).
++ * Switches atomically between boot 1794 MHz (MIF_PLL), 936 MHz (BUS3_PLL/2, DLL ON),
++ * and 528 MHz (BUS0_PLL/2, DLL+ODT OFF) with zero PLL relocks.
++ */
++static const uint16_t hm_dmc_set0_off[26] = {
++	0x8058u, 0x805cu, 0x8060u, 0x8064u, 0x8068u, 0x806cu, 0x8070u, 0x8074u,
++	0x8078u, 0x807cu, 0x8088u, 0x808cu, 0x809cu, 0x80a4u, 0x80a8u, 0x80b8u,
++	0x80bcu, 0x80c0u, 0x80c4u, 0x80c8u, 0x80e0u, 0x80e4u, 0x80ccu, 0x80d0u,
++	0x80d4u, 0x80d8u,
++};
++
++static struct {
++	bool ready, broken;
++	uint32_t cur_mhz;
++	uint32_t timing_set;
++	uint8_t boot_volt, cur_volt;
++	uint8_t boot_ccore_div[5]; /* 0x3a4, 0x3a8, 0x3ac, 0x3b0, 0x3b4 */
++	uint32_t timing[14][38];
++	uint32_t pscdc[12][5];
++	vm_offset_t top;        /* 0x10570000, 0x2000 */
++	vm_offset_t cmu_ccore;  /* 0x105b0000, 0x2000 */
++	vm_offset_t cmu_mif[4]; /* 0x1085/95/a5/b50000, 0x3000 */
++	vm_offset_t drex_misc;  /* 0x10520000, 0x9000 */
++	vm_offset_t dmc[4];     /* 0x1080/90/a0/b00000, 0x1000 */
++	vm_offset_t phy[4];     /* 0x1082/92/a2/b20000, 0x1000 */
++	vm_offset_t drexp[4];   /* 0x1089/99/a9/b90000, 0x1000 */
++} hm_mif;
++
++static bool
++hm_ect_find_block(const char *want, uint32_t *off_out)
++{
++	if (!hg_ect_ok || hg_ect_len < 16u) {
++		return false;
++	}
++	const uint8_t *b = (const uint8_t *)hg_ect_words;
++	uint32_t nhdr = hg_ect_words[3];
++	size_t wlen = strlen(want);
++	uint32_t pos = 16u;
++	for (uint32_t i = 0; i < nhdr && i < 32u && pos + 8u <= hg_ect_len; i++) {
++		uint32_t slen = hg_ect_words[pos >> 2];
++		pos += 4u;
++		uint32_t adv = ((slen + 1u) + 3u) & ~3u;
++		if (slen > 64u || pos + adv + 4u > hg_ect_len) {
++			break;
++		}
++		const char *name = (const char *)(b + pos);
++		pos += adv;
++		uint32_t boff = hg_ect_words[pos >> 2];
++		pos += 4u;
++		if (slen == wlen && memcmp(name, want, wlen) == 0 && boff < hg_ect_len) {
++			*off_out = boff;
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++hm_mrw(uint32_t mr_addr, uint32_t mr_op)
++{
++	hg_wr(hm_mif.drex_misc, 0x8000u, (mr_addr << 20) | 0x30000000u);
++	hg_wr(hm_mif.drex_misc, 0x8008u, mr_op);
++	hg_wr(hm_mif.drex_misc, 0x8004u, 0x10u);
++}
++
++static void
++hm_dmc_set_dvfs(uint32_t row_idx, uint32_t set)
++{
++	const uint32_t *dmc_p = &hm_mif.timing[row_idx][0];
++	const uint32_t *phy_p = &hm_mif.timing[row_idx][26];
++	const uint32_t *mrw_p = &hm_mif.timing[row_idx][31];
++
++	/* 1. Clear opposite set's 0x80c8/0x8178 before reprogramming. */
++	hg_wr(hm_mif.drex_misc, set ? 0x80c8u : 0x8178u, 0u);
++
++	/* 2. Wait for all 4 DMCs idle (+0x1d8 == 0 or 8) and program +0x1d0. */
++	for (unsigned ch = 0; ch < 4u; ch++) {
++		for (unsigned t = 0; t < 50000u; t++) {
++			uint32_t st = hg_rd(hm_mif.dmc[ch], 0x1d8u);
++			if (st == 0u || st == 8u) {
++				break;
++			}
++			__asm__ volatile("yield");
++		}
++		uint32_t d1d0 = (set == 0u && dmc_p[22] != 0u) ? (dmc_p[22] | 0x80000000u) : 0u;
++		hg_wr(hm_mif.dmc[ch], 0x1d0u, d1d0);
++	}
++
++	/* 3. Select target timing set on all 4 DREXPs. */
++	for (unsigned ch = 0; ch < 4u; ch++) {
++		hg_wr(hm_mif.drexp[ch], 0x3cu, set);
++	}
++
++	/* 4. Broadcast all 26 DMC timing words to target set (set0 + 0, set1 + 0xb0). */
++	uint32_t delta = set ? 0xb0u : 0u;
++	for (unsigned i = 0; i < 26u; i++) {
++		hg_wr(hm_mif.drex_misc, hm_dmc_set0_off[i] + delta, dmc_p[i]);
++	}
++
++	/* 5. Update PHY DVFS target set bit via broadcast 0x105240b8. */
++	uint32_t b8 = hg_rd(hm_mif.phy[0], 0xb8u);
++	hg_wr(hm_mif.drex_misc, 0x40b8u, (b8 & 0x3fffffffu) | (set ? 0x80000000u : 0x40000000u));
++
++	/* 6. Program 5 PHY timing words + 0x3c8 per channel (lane swizzle on ch 1 & 2). */
++	uint32_t p3 = phy_p[3], p4 = phy_p[4];
++	uint32_t p3_top = (p3 >> 20) & 0x3fu;
++	for (unsigned ch = 0; ch < 4u; ch++) {
++		uint32_t r3c8 = hg_rd(hm_mif.phy[ch], 0x3c8u);
++		uint32_t w3, w26;
++		if (ch == 0u || ch == 3u) {
++			w3 = (p3 & 0x03ffffffu) | (p3_top << 26);
++			w26 = p4;
++			r3c8 &= 0xff1fffffu;
++		} else {
++			w3 = (((p3 >> 12) & 7u) << 0) |
++			    (((p3 >> 15) & 7u) << 3) |
++			    (((p3 >>  0) & 7u) << 6) |
++			    (((p3 >>  3) & 7u) << 9) |
++			    (((p3 >>  6) & 7u) << 12) |
++			    (((p3 >>  9) & 7u) << 15) |
++			    (p3 & (3u << 18)) |
++			    (p3_top << 20) |
++			    (p3_top << 26);
++			w26 = (p4 & ~0x003f0000u) | (((p4 >> 16) & 7u) << 19);
++			r3c8 = (r3c8 & ~0x00e00000u) | (((p4 >> 19) & 7u) << 21);
++		}
++		uint32_t po = set ? 4u : 0u;
++		hg_wr(hm_mif.phy[ch], 0xbcu + po, phy_p[0]);
++		hg_wr(hm_mif.phy[ch], 0xc4u + po, phy_p[1]);
++		hg_wr(hm_mif.phy[ch], 0xccu + po, phy_p[2]);
++		hg_wr(hm_mif.phy[ch], 0xd4u + po, w3);
++		hg_wr(hm_mif.phy[ch], 0xdcu + po, w26);
++		hg_wr(hm_mif.phy[ch], 0x3c8u, r3c8);
++	}
++
++	/* 7. Broadcast LPDDR4 MR13 (FSP-WR) + MR1/2/3/11/12/14/22. */
++	hm_mrw(13u, set ? 0x40u : 0x80u);
++	hm_mrw(1u, mrw_p[0]);
++	hm_mrw(2u, mrw_p[1]);
++	hm_mrw(3u, mrw_p[2]);
++	hm_mrw(11u, mrw_p[3]);
++	hm_mrw(12u, mrw_p[4]);
++	hm_mrw(14u, mrw_p[5]);
++	hm_mrw(22u, mrw_p[6]);
++
++	/* 8. Arm DREXP timing set handshake. */
++	for (unsigned ch = 0; ch < 4u; ch++) {
++		hg_wr(hm_mif.drexp[ch], 0x54u, set ? 0xc0u : 0u);
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static bool
++hm_pscdc_trans(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t w4, uint32_t w5, uint32_t w6)
++{
++	uint32_t cur_cdiv = hg_rd(hm_mif.top, 0x3a0u) & 0xfu;
++	for (unsigned ch = 0; ch < 4u; ch++) {
++		hg_wr(hm_mif.cmu_mif[ch], 0x1000u, 1u);
++	}
++	hg_wr(hm_mif.cmu_ccore, 0x1000u, 1u);
++	hg_wr(hm_mif.top, 0x1004u, (w0 << 16) | (w1 & 0xffffu));
++	hg_wr(hm_mif.top, 0x1020u, 0x80000000u | (w2 << 12));
++	hg_wr(hm_mif.top, 0x1024u, 0x80020000u | (w3 << 12));
++	hg_wr(hm_mif.top, 0x1028u, 0x80031000u);
++	hg_wr(hm_mif.top, 0x102cu, 0x80040000u | (w4 << 12));
++	hg_wr(hm_mif.top, 0x1030u, 0u);
++	if (cur_cdiv > w6) {
++		hg_wr(hm_mif.top, 0x1010u, 0x80000000u | (w5 << 12));
++		hg_wr(hm_mif.top, 0x1014u, 0x80010000u | (w6 & 0xfu));
++	} else {
++		hg_wr(hm_mif.top, 0x1010u, 0x80010000u | (w6 & 0xfu));
++		hg_wr(hm_mif.top, 0x1014u, 0x80000000u | (w5 << 12));
++	}
++	hg_wr(hm_mif.top, 0x1018u, 0x80021000u);
++	hg_wr(hm_mif.top, 0x101cu, 0u);
++	__asm__ volatile ("dsb sy" ::: "memory");
++
++	hg_wr(hm_mif.top, 0x1000u, 0xc0000000u);
++	for (unsigned t = 0; t < 200000u; t++) {
++		if ((hg_rd(hm_mif.top, 0x1000u) & 0xc0000000u) == 0u) {
++			return true;
++		}
++		__asm__ volatile("yield");
++	}
++	return false;
++}
++
++static void
++hm_ccore_divs_set(uint32_t d528, uint32_t d264, uint32_t d132, uint32_t d66)
++{
++	(void)hb_div_write(hm_mif.top, 0x3acu, 0xfu, d528);
++	(void)hb_div_write(hm_mif.top, 0x3a4u, 0xfu, d264);
++	(void)hb_div_write(hm_mif.top, 0x3b0u, 0xfu, d132);
++	(void)hb_div_write(hm_mif.top, 0x3b4u, 0xfu, d66);
++}
++
++static bool
++hm_mif_set_switch_mux(uint32_t src)
++{
++	uint32_t v = hg_rd(hm_mif.top, 0x108cu);
++	hg_wr(hm_mif.top, 0x108cu, (v & ~(1u << 12)) | ((src & 1u) << 12));
++	uint32_t want = 1u << (src & 1u);
++	for (unsigned t = 0; t < 2000u; t++) {
++		if (((hg_rd(hm_mif.cmu_mif[0], 0x604u) >> 12) & 3u) == want) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static void
++hm_mif_init(uint8_t b1o, bool r1)
++{
++	vm_offset_t pmu = ml_io_map(0x105c0000u, 0x1000u);
++	hm_mif.top = ml_io_map(0x10570000u, 0x2000u);
++	hm_mif.cmu_ccore = ml_io_map(0x105b0000u, 0x2000u);
++	hm_mif.drex_misc = ml_io_map(0x10520000u, 0x9000u);
++	static const uint32_t cmu_pa[4]   = { 0x10850000u, 0x10950000u, 0x10a50000u, 0x10b50000u };
++	static const uint32_t dmc_pa[4]   = { 0x10800000u, 0x10900000u, 0x10a00000u, 0x10b00000u };
++	static const uint32_t phy_pa[4]   = { 0x10820000u, 0x10920000u, 0x10a20000u, 0x10b20000u };
++	static const uint32_t drexp_pa[4] = { 0x10890000u, 0x10990000u, 0x10a90000u, 0x10b90000u };
++	bool maps_ok = pmu && hm_mif.top && hm_mif.cmu_ccore && hm_mif.drex_misc;
++	for (unsigned ch = 0; ch < 4u; ch++) {
++		hm_mif.cmu_mif[ch] = ml_io_map(cmu_pa[ch], 0x3000u);
++		hm_mif.dmc[ch] = ml_io_map(dmc_pa[ch], 0x1000u);
++		hm_mif.phy[ch] = ml_io_map(phy_pa[ch], 0x1000u);
++		hm_mif.drexp[ch] = ml_io_map(drexp_pa[ch], 0x1000u);
++		if (!hm_mif.cmu_mif[ch] || !hm_mif.dmc[ch] || !hm_mif.phy[ch] || !hm_mif.drexp[ch]) {
++			maps_ok = false;
++		}
++	}
++	if (!maps_ok) {
++		printf("HEROLTE MIF: MMIO map failed\n");
++		return;
++	}
++	uint64_t dram_key = (((uint64_t)hg_rd(pmu, 0x9a8u) << 32) | (uint64_t)hg_rd(pmu, 0x9acu)) | 1ULL;
++	bool timing_ok = false, pscdc_ok = false;
++	uint32_t tm_off = 0, gen_off = 0;
++	if (hm_ect_find_block("TIMING", &tm_off) && tm_off + 12u <= hg_ect_len) {
++		uint32_t ntm = hg_ect_words[(tm_off + 8u) >> 2];
++		for (uint32_t i = 0; i < ntm && i < 32u; i++) {
++			uint32_t e = tm_off + 12u + i * 12u;
++			if (e + 12u > hg_ect_len) { break; }
++			uint64_t k = (uint64_t)hg_ect_words[e >> 2] | ((uint64_t)hg_ect_words[(e + 4u) >> 2] << 32);
++			uint32_t rel = hg_ect_words[(e + 8u) >> 2];
++			uint32_t to = tm_off + rel;
++			if (k == dram_key && to + 8u <= hg_ect_len) {
++				uint32_t nparam = hg_ect_words[to >> 2];
++				uint32_t nfreq = hg_ect_words[(to + 4u) >> 2];
++				if (nparam == 38u && nfreq >= 14u && to + 8u + 14u * 38u * 4u <= hg_ect_len) {
++					for (unsigned r = 0; r < 14u; r++) {
++						for (unsigned c = 0; c < 38u; c++) {
++							hm_mif.timing[r][c] = hg_ect_words[((to + 8u) >> 2) + r * 38u + c];
++						}
++					}
++					timing_ok = true;
++					break;
++				}
++			}
++		}
++	}
++	if (hm_ect_find_block("GEN", &gen_off) && gen_off + 12u <= hg_ect_len) {
++		const uint8_t *b = (const uint8_t *)hg_ect_words;
++		uint32_t ntbl = hg_ect_words[(gen_off + 8u) >> 2];
++		uint32_t pos = gen_off + 12u;
++		for (uint32_t i = 0; i < ntbl && i < 32u && pos + 8u <= hg_ect_len; i++) {
++			uint32_t slen = hg_ect_words[pos >> 2];
++			pos += 4u;
++			uint32_t adv = ((slen + 1u) + 3u) & ~3u;
++			if (slen > 64u || pos + adv + 4u > hg_ect_len) { break; }
++			const char *nm = (const char *)(b + pos);
++			pos += adv;
++			uint32_t rel = hg_ect_words[pos >> 2];
++			pos += 4u;
++			if (slen == 5u && memcmp(nm, "PSCDC", 5) == 0) {
++				uint32_t to = gen_off + rel;
++				if (to + 8u + 12u * 5u * 4u <= hg_ect_len &&
++				    hg_ect_words[to >> 2] == 5u && hg_ect_words[(to + 4u) >> 2] >= 12u) {
++					for (unsigned r = 0; r < 12u; r++) {
++						for (unsigned c = 0; c < 5u; c++) {
++							hm_mif.pscdc[r][c] = hg_ect_words[((to + 8u) >> 2) + r * 5u + c];
++						}
++					}
++					pscdc_ok = true;
++					break;
++				}
++			}
++		}
++	}
++	uint32_t phy0_b8 = hg_rd(hm_mif.phy[0], 0xb8u);
++	uint32_t drexp0_3c = hg_rd(hm_mif.drexp[0], 0x3cu);
++	printf("HEROLTE MIF: dram_key=%#llx timing=%s pscdc=%s | phy0_b8=%#x drexp0_3c=%#x mif0_2000=%#x\n",
++	    dram_key, timing_ok ? "ok(14x38)" : "MISS", pscdc_ok ? "ok(12x5)" : "MISS",
++	    phy0_b8, drexp0_3c, hg_rd(hm_mif.cmu_mif[0], 0x2000u));
++	printf("HEROLTE MIF: top 980=%#x 994=%#x 998=%#x 108c=%#x f10=%#x f1c=%#x 1000=%#x mif0_604=%#x\n",
++	    hg_rd(hm_mif.top, 0x980u), hg_rd(hm_mif.top, 0x994u), hg_rd(hm_mif.top, 0x998u),
++	    hg_rd(hm_mif.top, 0x108cu), hg_rd(hm_mif.top, 0xf10u), hg_rd(hm_mif.top, 0xf1cu),
++	    hg_rd(hm_mif.top, 0x1000u), hg_rd(hm_mif.cmu_mif[0], 0x604u));
++	uint32_t m_mode = 0, m_mhz = 936;
++	PE_parse_boot_argn("heromif_dvfs", &m_mode, sizeof(m_mode));
++	PE_parse_boot_argn("heromif_mhz", &m_mhz, sizeof(m_mhz));
++	hm_mif_mode = m_mode;
++	hm_mif_target_mhz = (m_mhz == 528u) ? 528u : 936u;
++	hm_mif.boot_volt = r1 ? b1o : 0x58u;
++	hm_mif.cur_volt = hm_mif.boot_volt;
++	hm_mif.cur_mhz = 1794u;
++	hm_mif.timing_set = drexp0_3c & 1u;
++	static const uint16_t cc_offs[5] = { 0x3a4u, 0x3a8u, 0x3acu, 0x3b0u, 0x3b4u };
++	for (unsigned i = 0; i < 5u; i++) {
++		hm_mif.boot_ccore_div[i] = (uint8_t)(hg_rd(hm_mif.top, cc_offs[i]) & 0xfu);
++	}
++	if (timing_ok && pscdc_ok && r1 && b1o >= 0x48u) {
++		hm_mif.ready = true;
++		printf("HEROLTE MIF: DVFS ready (mode=%u target=%u MHz, boot=1794 MHz @ %#x, set=%u)\n",
++		    hm_mif_mode, hm_mif_target_mhz, hm_mif.boot_volt, hm_mif.timing_set);
++	}
++}
++
++static bool
++hm_mif_set_volt(uint8_t target)
++{
++	extern bool herolte_apm_mif_voltage(uint8_t value);
++	if (hm_mif.cur_volt == target) {
++		return true;
++	}
++	uint8_t set = 0;
++	bool ok = herolte_apm_mif_voltage(target);
++	delay(200);
++	if (!ok || !herolte_apm_pmic_read(0x1bu, &set) || set != target) {
++		printf("HEROLTE MIF: vdd_mif %#x -> %#x failed (now %#x)\n", hm_mif.cur_volt, target, set);
++		return false;
++	}
++	hm_mif.cur_volt = target;
++	return true;
++}
++
++static void
++hm_mif_go(bool want_low)
++{
++	uint32_t mode = __atomic_load_n(&hm_mif_mode, __ATOMIC_ACQUIRE);
++	if (!hm_mif.ready || hm_mif.broken) {
++		return;
++	}
++	uint32_t want_mhz = (want_low && mode > 0) ?
++	    (__atomic_load_n(&hm_mif_target_mhz, __ATOMIC_ACQUIRE) <= 528u ? 528u : 936u) : 1794u;
++	uint8_t want_volt = hm_mif.boot_volt;
++	if (want_mhz == 936u && mode >= 2u && hm_mif.boot_volt > 0x46u) {
++		want_volt = 0x46u; /* 737.5 mV (safe >= ASV0 845 MHz) */
++	} else if (want_mhz == 528u && mode >= 2u && hm_mif.boot_volt > 0x3eu) {
++		want_volt = 0x3eu; /* 687.5 mV (ECT ASV0 floor for 546/421 MHz) */
++	}
++	if (hm_mif.cur_mhz == want_mhz && hm_mif.cur_volt == want_volt) {
++		return;
++	}
++
++	/* Inhibit Apollo C2 during atomic PSCDC DREX pause so no core resets mid-pause. */
++	__atomic_add_fetch(&herolte_c2_inhibit, 1u, __ATOMIC_ACQ_REL);
++	hg_msleep(2);
++
++	/* Raising voltage FIRST when moving to a higher OPP or re-raising vdd_mif. */
++	if (want_volt > hm_mif.cur_volt) {
++		if (!hm_mif_set_volt(want_volt)) {
++			hm_mif.broken = true;
++			__atomic_sub_fetch(&herolte_c2_inhibit, 1u, __ATOMIC_ACQ_REL);
++			return;
++		}
++	}
++
++	if (want_mhz != hm_mif.cur_mhz) {
++		if (hm_mif.cur_mhz == 1794u) {
++			/* Prepare PSCDC & switch clock gates (matching Samsung pscdc_switch). */
++			hg_wr(hm_mif.top, 0xf10u, hg_rd(hm_mif.top, 0xf10u) & ~1u);
++			hg_wr(hm_mif.top, 0xf1cu, hg_rd(hm_mif.top, 0xf1cu) & ~(1u << 2));
++			for (unsigned ch = 0; ch < 4u; ch++) {
++				hg_wr(hm_mif.cmu_mif[ch], 0x2000u, 0x3f0000u);
++			}
++			hg_wr(hm_mif.top, 0x980u, hg_rd(hm_mif.top, 0x980u) | 1u);
++			hg_wr(hm_mif.top, 0x994u, hg_rd(hm_mif.top, 0x994u) | 1u);
++			hg_wr(hm_mif.top, 0x998u, hg_rd(hm_mif.top, 0x998u) | 1u);
++			if (!hm_mif_set_switch_mux(1u)) {
++				printf("HEROLTE MIF: switch mux 0->1 timeout\n");
++				hm_mif.broken = true;
++				__atomic_sub_fetch(&herolte_c2_inhibit, 1u, __ATOMIC_ACQ_REL);
++				return;
++			}
++			/* Step 1: 1794 (MIF_PLL) -> 936 MHz (BUS3_PLL/2, DLL ON, timing row 12). */
++			hg_wr(hm_mif.drex_misc, 0x14u, 0x01200000u); /* direct_dmc_enable(1) */
++			hm_ccore_divs_set(1u, 3u, 7u, 7u);
++			uint32_t nset = hm_mif.timing_set ^ 1u;
++			hm_dmc_set_dvfs(12u, nset);
++			hm_mif.timing_set = nset;
++			bool ok = hm_pscdc_trans(hm_mif.pscdc[5][0], 936u, 3u, 1u, 1u,
++			    hm_mif.pscdc[5][1], hm_mif.pscdc[5][2]);
++			hg_wr(hm_mif.drex_misc, 0x14u, 0x00200000u); /* direct_dmc_enable(0) */
++			if (!ok) {
++				printf("HEROLTE MIF: PSCDC 1794->936 timeout\n");
++				hm_mif.broken = true;
++				__atomic_sub_fetch(&herolte_c2_inhibit, 1u, __ATOMIC_ACQ_REL);
++				return;
++			}
++			hm_mif.cur_mhz = 936u;
++		}
++		if (hm_mif.cur_mhz == 936u && want_mhz == 528u) {
++			/* Step 2: 936 (BUS3_PLL/2) -> 528 MHz (BUS0_PLL/2, DLL+ODT OFF, timing row 13). */
++			hg_wr(hm_mif.drex_misc, 0x14u, 0x01200000u);
++			hm_ccore_divs_set(2u, 5u, 11u, 7u);
++			uint32_t nset = hm_mif.timing_set ^ 1u;
++			hm_dmc_set_dvfs(13u, nset);
++			hm_mif.timing_set = nset;
++			bool ok = hm_pscdc_trans(hm_mif.pscdc[8][0], 528u, 0u, 1u, 1u,
++			    hm_mif.pscdc[8][1], hm_mif.pscdc[8][2]);
++			hg_wr(hm_mif.drex_misc, 0x14u, 0x00200000u);
++			if (!ok) {
++				printf("HEROLTE MIF: PSCDC 936->528 timeout\n");
++				hm_mif.broken = true;
++				__atomic_sub_fetch(&herolte_c2_inhibit, 1u, __ATOMIC_ACQ_REL);
++				return;
++			}
++			hm_mif.cur_mhz = 528u;
++		}
++		if (hm_mif.cur_mhz == 528u && want_mhz >= 936u) {
++			/* Step up: 528 (BUS0_PLL/2) -> 936 MHz (BUS3_PLL/2, DLL ON, timing row 12). */
++			hg_wr(hm_mif.drex_misc, 0x14u, 0x01200000u);
++			uint32_t nset = hm_mif.timing_set ^ 1u;
++			hm_dmc_set_dvfs(12u, nset);
++			hm_mif.timing_set = nset;
++			bool ok = hm_pscdc_trans(hm_mif.pscdc[5][0], 936u, 3u, 1u, 1u,
++			    hm_mif.pscdc[5][1], hm_mif.pscdc[5][2]);
++			hg_wr(hm_mif.drex_misc, 0x14u, 0x00200000u);
++			hm_ccore_divs_set(1u, 3u, 7u, 7u);
++			if (!ok) {
++				printf("HEROLTE MIF: PSCDC 528->936 timeout\n");
++				hm_mif.broken = true;
++				__atomic_sub_fetch(&herolte_c2_inhibit, 1u, __ATOMIC_ACQ_REL);
++				return;
++			}
++			hm_mif.cur_mhz = 936u;
++		}
++		if (hm_mif.cur_mhz == 936u && want_mhz == 1794u) {
++			/* Restore: 936 (BUS3_PLL/2) -> 1794 MHz (MIF_PLL, timing row 0). */
++			hg_wr(hm_mif.drex_misc, 0x14u, 0x01200000u);
++			uint32_t nset = hm_mif.timing_set ^ 1u;
++			hm_dmc_set_dvfs(0u, nset);
++			hm_mif.timing_set = nset;
++			bool ok = hm_pscdc_trans(hm_mif.pscdc[0][3], hm_mif.pscdc[0][4], 0u, 1u, 0u,
++			    hm_mif.pscdc[0][1], hm_mif.pscdc[0][2]);
++			hg_wr(hm_mif.drex_misc, 0x14u, 0x00200000u);
++			hm_ccore_divs_set(hm_mif.boot_ccore_div[2], hm_mif.boot_ccore_div[0],
++			    hm_mif.boot_ccore_div[3], hm_mif.boot_ccore_div[4]);
++			for (unsigned ch = 0; ch < 4u; ch++) {
++				hg_wr(hm_mif.cmu_mif[ch], 0x2000u, 0x3f1001u);
++			}
++			(void)hm_mif_set_switch_mux(0u);
++			hg_wr(hm_mif.top, 0x998u, hg_rd(hm_mif.top, 0x998u) & ~1u);
++			if (!ok) {
++				printf("HEROLTE MIF: PSCDC 936->1794 timeout\n");
++				hm_mif.broken = true;
++				__atomic_sub_fetch(&herolte_c2_inhibit, 1u, __ATOMIC_ACQ_REL);
++				return;
++			}
++			hm_mif.cur_mhz = 1794u;
++		}
++	}
++
++	/* Lower voltage LAST after frequency has settled. */
++	if (want_volt < hm_mif.cur_volt) {
++		(void)hm_mif_set_volt(want_volt);
++	}
++	__atomic_sub_fetch(&herolte_c2_inhibit, 1u, __ATOMIC_ACQ_REL);
++
++	static uint32_t mif_logs;
++	if (mif_logs < 16u) {
++		mif_logs++;
++		printf("HEROLTE MIF: -> %u MHz (vdd_mif %#x, set=%u)\n",
++		    hm_mif.cur_mhz, hm_mif.cur_volt, hm_mif.timing_set);
++	}
++}
++
+ static void
+ ha_apollo_go(bool want_low)
+ {
+@@ -3956,6 +4451,7 @@ hg_cpu_up(void)
+ 		printf("HEROLTE BUS: screen-off dvfs_int lv14 ready (mode=%u, 17 clks, vdd_int %#x -> %#x%s)\n",
+ 		    hb_bus_mode, hb_bus.boot_volt, hb_bus.volt_ok ? hb_bus.low_volt : hb_bus.boot_volt,
+ 		    hb_bus.volt_ok ? "" : " clk-only");
++		hm_mif_init(b1o, r1);
+ 		vm_offset_t pmu_c = ml_io_map(0x105c0000u, 0x4000);
+ 		if (pmu_c) {
+ 			for (unsigned cpu = 0; cpu < 4; cpu++) {
+@@ -4247,6 +4743,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			gov_quiet_ms = 0;
+ 		}
+ 		if (!screen_off || wake_boost) {
++			hm_mif_go(false);
+ 			hb_bus_go(false);
+ 		}
+ 		if (mngs_off_mask != 0 && (!screen_off || wake_boost)) {
+@@ -4340,6 +4837,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 		if (screen_off && !wake_boost) {
+ 			extern void herolte_c2_sample_pmu(void);
+ 			hb_bus_go(true);
++			hm_mif_go(true);
+ 			herolte_c2_sample_pmu();
+ 		}
+ 		poll_ms = (screen_off && !wake_boost && (hc.broken || rate == 4) &&
+@@ -4351,9 +4849,9 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			    uint64_t res_ms_out[4], uint32_t pmu_off_out[4], int32_t *last_rc_out);
+ 			last_log = now;
+ 			int b = herolte_fg_temp_dc;
+-			printf("HEROLTE POWER: SoC %d C (big %d, little %d, GPU %d, ISP %d; most %d), battery reg %d.%u C, Mongoose %s, bus %s, screen %s, "
++			printf("HEROLTE POWER: SoC %d C (big %d, little %d, GPU %d, ISP %d; most %d), battery reg %d.%u C, Mongoose %s, bus %s, mif %u, screen %s, "
+ 			    "switches %u\n", top, c[0], c[1], c[2], c[3], seen_max, b / 10, (unsigned)(b < 0 ? -b : b) % 10,
+-			    hc.high ? "up" : "down", hb_bus.low ? "low" : "boot", off ? "off" : "on", gov_switches);
++			    hc.high ? "up" : "down", hb_bus.low ? "low" : "boot", hm_mif.cur_mhz ? hm_mif.cur_mhz : 1794u, off ? "off" : "on", gov_switches);
+ 			uint64_t c2e[4], c2r[4], c2a[4], c2ms[4];
+ 			uint32_t c2p[4];
+ 			int32_t c2rc = 0;
+@@ -6291,12 +6789,6 @@ hg_wifi_thread(__unused void *arg, __unused wait_result_t wr)
+ 	herolte_wifi_firmware(cfg);
+ }
+ 
+-#define HG_ECT_PA   0xa0000000u
+-#define HG_ECT_SIZE 0x19000u
+-static uint32_t hg_ect_words[HG_ECT_SIZE / 4u];
+-static uint32_t hg_ect_len;
+-static bool hg_ect_ok;
+-
+ static void
+ hg_ect_capture(void)
+ {
+diff --git a/bsd/dev/herolte_touch.c b/bsd/dev/herolte_touch.c
+index edb129e..43163fb 100644
+--- a/bsd/dev/herolte_touch.c
++++ b/bsd/dev/herolte_touch.c
+@@ -535,6 +535,14 @@ herolte_apm_int_voltage(uint8_t value)
+ 	return apm_ready && apm_pmic_write(0x21, value);
+ }
+ 
++/* For herolte_gpu.c: vdd_mif only (BUCK1, 0x1b). Refused until the touch thread has started the APM. */
++bool herolte_apm_mif_voltage(uint8_t value);
++bool
++herolte_apm_mif_voltage(uint8_t value)
++{
++	return apm_ready && apm_pmic_write(0x1b, value);
++}
++
+ static bool
+ apm_touch_set_power(bool on)
+ {
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 09c7ce2..0b6881f 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -495,6 +495,7 @@ extern void a5xelte_gic_cpu_restore(void);
+ uint32_t herolte_c2_mode = 1;           /* 0=off, 1=screen-off only, 2=always on cpu 0..3 */
+ uint32_t herolte_c2_mask = 0x0fu;       /* default cpu 0..3; sysctl kern.herolte_c2_mask controls bitmask */
+ uint32_t herolte_c2_min_us = 750u;      /* stock DTB cpu-sleep-boot min-residency-us (0x2ee) */
++volatile uint32_t herolte_c2_inhibit;   /* non-zero inhibits C2 entry during atomic MIF PSCDC switches */
+ 
+ static volatile uint32_t hc2_ready;
+ static uint32_t hc2_valid_mask;
+@@ -651,7 +652,8 @@ herolte_c2_init(uint32_t entry_pa, uint32_t *valid_out, uint32_t *mct_out,
+ static bool
+ herolte_cpu_try_c2(cpu_data_t *cpu_data_ptr)
+ {
+-	if (!__atomic_load_n(&hc2_ready, __ATOMIC_ACQUIRE)) {
++	if (!__atomic_load_n(&hc2_ready, __ATOMIC_ACQUIRE) ||
++	    __atomic_load_n(&herolte_c2_inhibit, __ATOMIC_ACQUIRE) != 0) {
+ 		return false;
+ 	}
+ 	unsigned int cpu = (unsigned int)cpu_data_ptr->cpu_number;
