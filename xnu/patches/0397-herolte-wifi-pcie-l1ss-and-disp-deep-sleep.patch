@@ -12,22 +12,25 @@ index a24ea1f..e11623a 100644
  	*full = *external && dtls == 4u;
  	static unsigned logged;
 diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
-index 019048a..ae3a934 100644
+index 019048a..abb2efe 100644
 --- a/bsd/dev/herolte_gpu.c
 +++ b/bsd/dev/herolte_gpu.c
-@@ -3669,6 +3669,72 @@ SYSCTL_UINT(_kern, OID_AUTO, herolte_mif_dvfs, CTLFLAG_RW | CTLFLAG_LOCKED, &hm_
+@@ -3669,6 +3669,75 @@ SYSCTL_UINT(_kern, OID_AUTO, herolte_mif_dvfs, CTLFLAG_RW | CTLFLAG_LOCKED, &hm_
      "Screen-off MIF LPDDR4 DVFS: 0=off, 1=clocks only, 2=clocks+vdd_mif");
  SYSCTL_UINT(_kern, OID_AUTO, herolte_mif_mhz, CTLFLAG_RW | CTLFLAG_LOCKED, &hm_mif_target_mhz, 0,
      "Screen-off MIF target frequency in MHz (528 or 936)");
 +extern uint32_t herolte_wifi_ps;
 +SYSCTL_UINT(_kern, OID_AUTO, herolte_wifi_ps, CTLFLAG_RW | CTLFLAG_LOCKED, &herolte_wifi_ps, 0,
 +    "Screen-off BCM4359 Wi-Fi deep PS (DTIM=3, ARP/ND offload, suppress background scans)");
-+static uint32_t hg_pcie_l1ss_mode = 2; /* 0=off, 1=screen-off L1, 2=screen-off L1+L1.2, 3=always L1+L1.2 */
++static uint32_t hg_pcie_l1ss_mode = 0; /* 0=off, 1=screen-off L1, 2=screen-off L1+L1.2, 3=always L1+L1.2 */
 +SYSCTL_UINT(_kern, OID_AUTO, herolte_pcie_l1ss, CTLFLAG_RW | CTLFLAG_LOCKED, &hg_pcie_l1ss_mode, 0,
 +    "Exynos 8890 Wi-Fi PCIe ASPM L1/L1.2: 0=off, 1=screen-off L1, 2=screen-off L1+L1.2, 3=always");
-+static uint32_t hg_disp_sleep_mode = 2; /* 0=0x28/0x29 only, 1=+ULPS+DISP_PLL off, 2=+SLEEP_IN(0x10/0x11) */
++static uint32_t hg_disp_sleep_mode = 0; /* 0=0x28 only, 1=+ULPS, 2=+SLEEP_IN(0x10)+ULPS, 3=+DISP_PLL off */
 +SYSCTL_UINT(_kern, OID_AUTO, herolte_disp_sleep, CTLFLAG_RW | CTLFLAG_LOCKED, &hg_disp_sleep_mode, 0,
-+    "S6E3HF4 screen-off display sleep: 0=0x28 only, 1=+ULPS+DISP_PLL off, 2=+SLEEP_IN(0x10)");
++    "S6E3HF4 screen-off display sleep: 0=0x28 only, 1=+ULPS, 2=+SLEEP_IN+ULPS, 3=+DISP_PLL off");
++static uint32_t hg_pd_cam_off = 0;
++SYSCTL_UINT(_kern, OID_AUTO, herolte_pd_cam, CTLFLAG_RW | CTLFLAG_LOCKED, &hg_pd_cam_off, 0,
++    "Power off pd-cam0/pd-cam1 when unused (1=off)");
 +volatile uint32_t herolte_usb_cable = 1;
 +
 +static struct {
@@ -88,7 +91,7 @@ index 019048a..ae3a934 100644
  
  static struct {
  	bool saved, low, broken, volt_down;
-@@ -4824,6 +4890,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -4824,6 +4893,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
  		if (!screen_off || wake_boost) {
  			hb_bus_go(false);
  			hm_mif_go(false);
@@ -96,15 +99,45 @@ index 019048a..ae3a934 100644
  		}
  		if (mngs_off_mask != 0 && (!screen_off || wake_boost)) {
  			extern kern_return_t processor_start(struct processor *);
-@@ -4917,6 +4984,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -4917,8 +4987,37 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
  			extern void herolte_c2_sample_pmu(void);
  			hm_mif_go(true);
  			hb_bus_go(true);
 +			hg_pcie_set_l1ss(true);
  			herolte_c2_sample_pmu();
  		}
++		{
++			extern void herolte_disp_deep_sync(void);
++			herolte_disp_deep_sync();
++			static vm_offset_t cam_pmu;
++			static bool cam_off_state;
++			bool want_cam_off = __atomic_load_n(&hg_pd_cam_off, __ATOMIC_ACQUIRE) != 0;
++			if (want_cam_off != cam_off_state) {
++				if (!cam_pmu) {
++					cam_pmu = ml_io_map(0x105c4000u, 0x1000u);
++				}
++				if (cam_pmu) {
++					static const uint32_t offs[2] = { 0x020u, 0x0a0u };
++					for (unsigned i = 0; i < 2u; i++) {
++						hg_wr(cam_pmu, offs[i], want_cam_off ? 0u : 0xfu);
++						for (unsigned t = 0; t < 500u; t++) {
++							uint32_t st = hg_rd(cam_pmu, offs[i] + 4u) & 0xfu;
++							if ((want_cam_off && st == 0u) || (!want_cam_off && st == 0xfu)) {
++								break;
++							}
++							delay(10);
++						}
++					}
++					cam_off_state = want_cam_off;
++					printf("HEROLTE POWER: pd-cam0/1 -> %s (cam0=%#x cam1=%#x)\n",
++					    want_cam_off ? "off" : "on", hg_rd(cam_pmu, 0x024u), hg_rd(cam_pmu, 0x0a4u));
++				}
++			}
++		}
  		poll_ms = (screen_off && !wake_boost && (hc.broken || rate == 4) &&
-@@ -4928,9 +4996,10 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 		    (!g3d_dvfs || ((!hg_g3d_dvfs_ok || hg_g3d_is_low) && (!hg_pdidle_on || hg_g3d_pd_off || hg_up_state != 1)))) ? 1000u : 200u;
+ 		uint64_t since = 0;
+@@ -4928,9 +5027,10 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
  			    uint64_t res_ms_out[4], uint32_t pmu_off_out[4], int32_t *last_rc_out);
  			last_log = now;
  			int b = herolte_fg_temp_dc;
@@ -117,7 +150,7 @@ index 019048a..ae3a934 100644
  			uint64_t c2e[4], c2r[4], c2a[4], c2ms[4];
  			uint32_t c2p[4];
  			int32_t c2rc = 0;
-@@ -5763,23 +5832,30 @@ hg_dsim_dcs_short(vm_offset_t dsim, uint8_t cmd)
+@@ -5763,33 +5863,186 @@ hg_dsim_dcs_short(vm_offset_t dsim, uint8_t cmd)
  }
  
  static bool hg_disp_is_off;
@@ -125,6 +158,149 @@ index 019048a..ae3a934 100644
 +static bool hg_disp_ulps_done;
 +static bool hg_disp_pll_off;
 +static volatile uint32_t hg_bright_gen;
++static vm_offset_t hg_disp_decon, hg_disp_dsim, hg_disp_disp0;
++
++static void
++hg_disp_pll_on_locked(void)
++{
++	if (hg_disp_pll_off && hg_disp_disp0) {
++		hg_wr(hg_disp_disp0, 0x100u, hg_rd(hg_disp_disp0, 0x100u) | (1u << 31));
++		for (unsigned t = 0; t < 2000u && !(hg_rd(hg_disp_disp0, 0x100u) & (1u << 29)); t++) {
++			delay(1);
++		}
++		hg_wr(hg_disp_disp0, 0x200u, hg_rd(hg_disp_disp0, 0x200u) | (1u << 12));
++		for (unsigned t = 0; t < 2000u && (((hg_rd(hg_disp_disp0, 0x600u) >> 12) & 3u) != 2u); t++) {
++			delay(1);
++		}
++		hg_disp_pll_off = false;
++	}
++}
++
++static void
++hg_disp_ulps_exit_locked(void)
++{
++	if (hg_disp_ulps_done && hg_disp_dsim) {
++		hg_wr(hg_disp_dsim, 0x1cu, (hg_rd(hg_disp_dsim, 0x1cu) & ~0x5u) | 0x5u);
++		for (unsigned t = 0; t < 1000u; t++) {
++			uint32_t st = hg_rd(hg_disp_dsim, 0x08u);
++			if (((st >> 4) & 0xfu) == 0u && !(st & (1u << 9))) {
++				break;
++			}
++			delay(10);
++		}
++		delay(1000);
++		hg_wr(hg_disp_dsim, 0x1cu, hg_rd(hg_disp_dsim, 0x1cu) & ~0xfu);
++		hg_disp_ulps_done = false;
++	}
++}
++
++static void
++hg_disp_slpout_locked(void)
++{
++	if (hg_disp_slpin_done && hg_disp_dsim) {
++		bool s_ok = hg_dsim_dcs_short(hg_disp_dsim, 0x11u); /* SLEEP_OUT */
++		hg_msleep(120);
++		static const uint8_t key2_on[]  = { 0xf0u, 0x5au, 0x5au };
++		static const uint8_t key3_on[]  = { 0xfcu, 0x5au, 0x5au };
++		static const uint8_t te_ed[]    = { 0xedu, 0x44u };
++		static const uint8_t te_start[] = { 0xb9u, 0x01u, 0x09u, 0xffu, 0x00u, 0x09u };
++		static const uint8_t key3_off[] = { 0xfcu, 0xa5u, 0xa5u };
++		static const uint8_t key2_off[] = { 0xf0u, 0xa5u, 0xa5u };
++		(void)hg_dsim_dcs_long(hg_disp_dsim, key2_on, sizeof(key2_on));
++		(void)hg_dsim_dcs_long(hg_disp_dsim, key3_on, sizeof(key3_on));
++		(void)hg_dsim_dcs_short(hg_disp_dsim, 0x35u); /* TE_ON */
++		(void)hg_dsim_dcs_long(hg_disp_dsim, te_ed, sizeof(te_ed));
++		(void)hg_dsim_dcs_long(hg_disp_dsim, te_start, sizeof(te_start));
++		(void)hg_dsim_dcs_long(hg_disp_dsim, key3_off, sizeof(key3_off));
++		(void)hg_dsim_dcs_long(hg_disp_dsim, key2_off, sizeof(key2_off));
++		hg_disp_slpin_done = false;
++		__atomic_add_fetch(&hg_bright_gen, 1u, __ATOMIC_RELEASE);
++		if (!s_ok) {
++			printf("HEROLTE DISP: SLEEP_OUT DCS failed\n");
++		}
++	}
++}
++
++static void
++hg_disp_apply_deep_locked(uint32_t dmode)
++{
++	if (!hg_disp_is_off || !hg_disp_dsim) {
++		return;
++	}
++	bool want_slp = dmode >= 2u;
++	bool want_ulps = dmode >= 1u;
++	bool want_pll_off = dmode >= 3u;
++	if (want_slp == hg_disp_slpin_done && want_ulps == hg_disp_ulps_done && want_pll_off == hg_disp_pll_off) {
++		return;
++	}
++	if (!want_pll_off && hg_disp_pll_off) {
++		hg_disp_pll_on_locked();
++	}
++	if ((!want_ulps || (want_slp != hg_disp_slpin_done)) && hg_disp_ulps_done) {
++		hg_disp_ulps_exit_locked();
++	}
++	if (want_slp && !hg_disp_slpin_done) {
++		if (hg_dsim_dcs_short(hg_disp_dsim, 0x10u)) { /* SLEEP_IN */
++			hg_msleep(120);
++			hg_disp_slpin_done = true;
++		}
++	} else if (!want_slp && hg_disp_slpin_done) {
++		hg_disp_slpout_locked();
++	}
++	bool u_ok = hg_disp_ulps_done;
++	if (want_ulps && !hg_disp_ulps_done) {
++		hg_wr(hg_disp_dsim, 0x1cu, (hg_rd(hg_disp_dsim, 0x1cu) & ~0xau) | 0xau);
++		u_ok = false;
++		for (unsigned t = 0; t < 1000u; t++) {
++			uint32_t st = hg_rd(hg_disp_dsim, 0x08u);
++			if (((st >> 4) & 0xfu) == 0xfu && (st & (1u << 9))) {
++				u_ok = true;
++				break;
++			}
++			delay(10);
++		}
++		hg_disp_ulps_done = true;
++	}
++	if (want_pll_off && !hg_disp_pll_off && hg_disp_disp0 && (hg_rd(hg_disp_disp0, 0x200u) & (1u << 12))) {
++		hg_wr(hg_disp_disp0, 0x200u, hg_rd(hg_disp_disp0, 0x200u) & ~(1u << 12));
++		bool sw = false;
++		for (unsigned t = 0; t < 2000u; t++) {
++			if (((hg_rd(hg_disp_disp0, 0x600u) >> 12) & 3u) == 1u) {
++				sw = true;
++				break;
++			}
++			delay(1);
++		}
++		if (sw) {
++			hg_wr(hg_disp_disp0, 0x100u, hg_rd(hg_disp_disp0, 0x100u) & ~(1u << 31));
++			hg_disp_pll_off = true;
++		}
++	}
++	static uint32_t sleep_logs;
++	if (sleep_logs < 16u) {
++		sleep_logs++;
++		printf("HEROLTE DISP: deep sleep mode=%u (slpin=%u ulps=%u pll_off=%u dsim08=%#x)\n",
++		    dmode, hg_disp_slpin_done ? 1u : 0u, u_ok ? 1u : 0u,
++		    hg_disp_pll_off ? 1u : 0u, hg_rd(hg_disp_dsim, 0x08u));
++	}
++}
++
++void herolte_disp_deep_sync(void);
++void
++herolte_disp_deep_sync(void)
++{
++	if (!__atomic_load_n(&hg_disp_is_off, __ATOMIC_ACQUIRE) || !hg_disp_dsim) {
++		return;
++	}
++	uint32_t dmode = __atomic_load_n(&hg_disp_sleep_mode, __ATOMIC_ACQUIRE);
++	bool want_slp = dmode >= 2u, want_ulps = dmode >= 1u, want_pll = dmode >= 3u;
++	if (want_slp == hg_disp_slpin_done && want_ulps == hg_disp_ulps_done && want_pll == hg_disp_pll_off) {
++		return;
++	}
++	lck_mtx_lock(hg_disp_mtx);
++	hg_disp_apply_deep_locked(dmode);
++	lck_mtx_unlock(hg_disp_mtx);
++}
  
  /*
 - * (0390) True display sleep on s6e3hf4_wqhd (hero2lte): send DCS DISPLAY_OFF (0x28)
@@ -132,8 +308,9 @@ index 019048a..ae3a934 100644
 - * reverse on wake with DISPLAY_ON (0x29) + unmask HW_TRIG. Boot-arg herodisp_off=0 disables.
 + * (0390/0397) Deep display sleep on s6e3hf4_wqhd (hero2lte):
 + *   herodisp_sleep=0: DCS DISPLAY_OFF (0x28) + HW_TRIG mask only
-+ *   herodisp_sleep=1: + MIPI DSIM ULPS (0x1390001c) + DISP_PLL power-down (0x13ad0100/200)
-+ *   herodisp_sleep=2: + DCS SLEEP_IN (0x10) / SLEEP_OUT (0x11) + S6E3HF4 TE & AOR restore (default)
++ *   herodisp_sleep=1: + MIPI DSIM ULPS (0x1390001c)
++ *   herodisp_sleep=2: + DCS SLEEP_IN (0x10) / SLEEP_OUT (0x11) + ULPS + S6E3HF4 TE & AOR restore
++ *   herodisp_sleep=3: + DISP_PLL power-down (0x13ad0200/600/100)
   */
  void herolte_disp_power(bool on);
  void
@@ -141,116 +318,58 @@ index 019048a..ae3a934 100644
  {
  	static int enabled = -1;
 -	static vm_offset_t decon, dsim;
-+	static vm_offset_t decon, dsim, disp0;
  	if (enabled < 0) {
  		uint32_t v = 1;
  		PE_parse_boot_argn("herodisp_off", &v, sizeof(v));
+-		decon = ml_io_map(0x13960000u, 0x1000);
+-		dsim = ml_io_map(0x13900000u, 0x1000);
+-		bool dsc = decon && (hg_rd(decon, 0x230) & 0x11u) == 0x11u;
+-		enabled = (v && dsc && decon && dsim) ? 1 : 0;
 +		PE_parse_boot_argn("herodisp_sleep", &hg_disp_sleep_mode, sizeof(hg_disp_sleep_mode));
- 		decon = ml_io_map(0x13960000u, 0x1000);
- 		dsim = ml_io_map(0x13900000u, 0x1000);
-+		disp0 = ml_io_map(0x13ad0000u, 0x1000);
- 		bool dsc = decon && (hg_rd(decon, 0x230) & 0x11u) == 0x11u;
- 		enabled = (v && dsc && decon && dsim) ? 1 : 0;
++		hg_disp_decon = ml_io_map(0x13960000u, 0x1000);
++		hg_disp_dsim = ml_io_map(0x13900000u, 0x1000);
++		hg_disp_disp0 = ml_io_map(0x13ad0000u, 0x1000);
++		bool dsc = hg_disp_decon && (hg_rd(hg_disp_decon, 0x230) & 0x11u) == 0x11u;
++		enabled = (v && dsc && hg_disp_decon && hg_disp_dsim) ? 1 : 0;
  	}
-@@ -5788,6 +5864,50 @@ herolte_disp_power(bool on)
+ 	if (enabled != 1) {
+ 		return;
  	}
  	lck_mtx_lock(hg_disp_mtx);
  	if (on && hg_disp_is_off) {
-+		if (hg_disp_pll_off && disp0) {
-+			hg_wr(disp0, 0x100u, hg_rd(disp0, 0x100u) | (1u << 31));
-+			for (unsigned t = 0; t < 2000u && !(hg_rd(disp0, 0x100u) & (1u << 29)); t++) {
-+				delay(1);
-+			}
-+			hg_wr(disp0, 0x200u, hg_rd(disp0, 0x200u) | (1u << 12));
-+			hg_disp_pll_off = false;
-+		}
-+		if (hg_disp_ulps_done) {
-+			/* Samsung dsim_reg_set_ulps(0): TXULPSEXIT | TXULPSCLKEXIT */
-+			hg_wr(dsim, 0x1cu, (hg_rd(dsim, 0x1cu) & ~0x5u) | 0x5u);
-+			for (unsigned t = 0; t < 1000u; t++) {
-+				uint32_t st = hg_rd(dsim, 0x08u);
-+				if (((st >> 4) & 0xfu) == 0u && !(st & (1u << 9))) {
-+					break;
-+				}
-+				delay(10);
-+			}
-+			delay(1000);
-+			hg_wr(dsim, 0x1cu, hg_rd(dsim, 0x1cu) & ~0xfu);
-+			hg_disp_ulps_done = false;
-+		}
-+		if (hg_disp_slpin_done) {
-+			bool s_ok = hg_dsim_dcs_short(dsim, 0x11u); /* SLEEP_OUT */
-+			hg_msleep(120);
-+			static const uint8_t key2_on[]  = { 0xf0u, 0x5au, 0x5au };
-+			static const uint8_t key3_on[]  = { 0xfcu, 0x5au, 0x5au };
-+			static const uint8_t te_ed[]    = { 0xedu, 0x44u };
-+			static const uint8_t te_start[] = { 0xb9u, 0x01u, 0x09u, 0xffu, 0x00u, 0x09u };
-+			static const uint8_t key3_off[] = { 0xfcu, 0xa5u, 0xa5u };
-+			static const uint8_t key2_off[] = { 0xf0u, 0xa5u, 0xa5u };
-+			(void)hg_dsim_dcs_long(dsim, key2_on, sizeof(key2_on));
-+			(void)hg_dsim_dcs_long(dsim, key3_on, sizeof(key3_on));
-+			(void)hg_dsim_dcs_short(dsim, 0x35u); /* TE_ON */
-+			(void)hg_dsim_dcs_long(dsim, te_ed, sizeof(te_ed));
-+			(void)hg_dsim_dcs_long(dsim, te_start, sizeof(te_start));
-+			(void)hg_dsim_dcs_long(dsim, key3_off, sizeof(key3_off));
-+			(void)hg_dsim_dcs_long(dsim, key2_off, sizeof(key2_off));
-+			hg_disp_slpin_done = false;
-+			__atomic_add_fetch(&hg_bright_gen, 1u, __ATOMIC_RELEASE);
-+			if (!s_ok) {
-+				printf("HEROLTE DISP: SLEEP_OUT DCS failed\n");
-+			}
-+		}
- 		bool ok = hg_dsim_dcs_short(dsim, 0x29u); /* DISPLAY_ON */
- 		hg_wr(decon, 0x70, hg_rd(decon, 0x70) & ~(1u << 5)); /* unmask HW_TRIG */
+-		bool ok = hg_dsim_dcs_short(dsim, 0x29u); /* DISPLAY_ON */
+-		hg_wr(decon, 0x70, hg_rd(decon, 0x70) & ~(1u << 5)); /* unmask HW_TRIG */
++		hg_disp_pll_on_locked();
++		hg_disp_ulps_exit_locked();
++		hg_disp_slpout_locked();
++		bool ok = hg_dsim_dcs_short(hg_disp_dsim, 0x29u); /* DISPLAY_ON */
++		hg_wr(hg_disp_decon, 0x70, hg_rd(hg_disp_decon, 0x70) & ~(1u << 5)); /* unmask HW_TRIG */
  		hg_disp_is_off = false;
-@@ -5799,6 +5919,7 @@ herolte_disp_power(bool on)
+ 		lck_mtx_unlock(hg_disp_mtx);
+ 		thread_wakeup((event_t)&hg_bright_ev);
+@@ -5799,16 +6052,17 @@ herolte_disp_power(bool on)
  		return;
  	}
  	if (!on && !hg_disp_is_off) {
-+		uint32_t dmode = __atomic_load_n(&hg_disp_sleep_mode, __ATOMIC_ACQUIRE);
- 		for (unsigned t = 0; t < 2500 && (hg_rd(decon, 0x8c) & 0xffff) != 0; t++) {
+-		for (unsigned t = 0; t < 2500 && (hg_rd(decon, 0x8c) & 0xffff) != 0; t++) {
++		for (unsigned t = 0; t < 2500 && (hg_rd(hg_disp_decon, 0x8c) & 0xffff) != 0; t++) {
  			delay(10);
  		}
-@@ -5808,6 +5929,38 @@ herolte_disp_power(bool on)
+-		hg_wr(decon, 0x70, hg_rd(decon, 0x70) | (1u << 5)); /* mask HW_TRIG */
+-		for (unsigned t = 0; t < 2500 && (hg_rd(decon, 0x8c) & 0xffff) != 0; t++) {
++		hg_wr(hg_disp_decon, 0x70, hg_rd(hg_disp_decon, 0x70) | (1u << 5)); /* mask HW_TRIG */
++		for (unsigned t = 0; t < 2500 && (hg_rd(hg_disp_decon, 0x8c) & 0xffff) != 0; t++) {
+ 			delay(10);
  		}
  		delay(10);
- 		bool ok = hg_dsim_dcs_short(dsim, 0x28u); /* DISPLAY_OFF */
-+		if (dmode >= 2u) {
-+			if (hg_dsim_dcs_short(dsim, 0x10u)) { /* SLEEP_IN */
-+				hg_msleep(120);
-+				hg_disp_slpin_done = true;
-+			}
-+		}
-+		if (dmode >= 1u) {
-+			/* Samsung dsim_reg_set_ulps(1): TXULPSDAT | TXULPSCLK */
-+			hg_wr(dsim, 0x1cu, (hg_rd(dsim, 0x1cu) & ~0xau) | 0xau);
-+			bool u_ok = false;
-+			for (unsigned t = 0; t < 1000u; t++) {
-+				uint32_t st = hg_rd(dsim, 0x08u);
-+				if (((st >> 4) & 0xfu) == 0xfu && (st & (1u << 9))) {
-+					u_ok = true;
-+					break;
-+				}
-+				delay(10);
-+			}
-+			hg_disp_ulps_done = true;
-+			if (disp0 && (hg_rd(disp0, 0x200u) & (1u << 12))) {
-+				hg_wr(disp0, 0x200u, hg_rd(disp0, 0x200u) & ~(1u << 12));
-+				hg_wr(disp0, 0x100u, hg_rd(disp0, 0x100u) & ~(1u << 31));
-+				hg_disp_pll_off = true;
-+			}
-+			static uint32_t sleep_logs;
-+			if (sleep_logs < 8u) {
-+				sleep_logs++;
-+				printf("HEROLTE DISP: deep sleep (slpin=%u ulps=%u pll_off=%u dsim08=%#x)\n",
-+				    hg_disp_slpin_done ? 1u : 0u, u_ok ? 1u : 0u,
-+				    hg_disp_pll_off ? 1u : 0u, hg_rd(dsim, 0x08u));
-+			}
-+		}
+-		bool ok = hg_dsim_dcs_short(dsim, 0x28u); /* DISPLAY_OFF */
++		bool ok = hg_dsim_dcs_short(hg_disp_dsim, 0x28u); /* DISPLAY_OFF */
  		hg_disp_is_off = true;
++		hg_disp_apply_deep_locked(__atomic_load_n(&hg_disp_sleep_mode, __ATOMIC_ACQUIRE));
  		lck_mtx_unlock(hg_disp_mtx);
  		if (!ok) {
-@@ -5839,14 +5992,15 @@ hg_bright_thread(__unused void *arg, __unused wait_result_t wr)
+ 			printf("HEROLTE DISP: DISPLAY_OFF DCS failed\n");
+@@ -5839,14 +6093,15 @@ hg_bright_thread(__unused void *arg, __unused wait_result_t wr)
  	}
  	hg_hwbl_active = true;
  	printf("HEROLTE HWBL: hardware OLED AOR brightness active (%s)\n", dsc ? "s6e3hf4" : "generic");
@@ -268,7 +387,7 @@ index 019048a..ae3a934 100644
  			uint64_t deadline;
  			clock_interval_to_deadline(5000, NSEC_PER_MSEC, &deadline);
  			(void)assert_wait_deadline((event_t)&hg_bright_ev, THREAD_UNINT, deadline);
-@@ -5920,6 +6074,7 @@ hg_bright_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -5920,6 +6175,7 @@ hg_bright_thread(__unused void *arg, __unused wait_result_t wr)
  		lck_mtx_unlock(hg_disp_mtx);
  		applied = next;
  		applied_max = amax;
@@ -276,17 +395,17 @@ index 019048a..ae3a934 100644
  		if (++logged <= 25 || !ok) {
  			printf("HEROLTE HWBL: level %u -> AOR off=%u (0x%02x 0x%02x): %s\n",
  			    next, off, aor[1], aor[2], ok ? "ok" : "FAIL");
-@@ -6162,6 +6317,9 @@ hg_bus_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -6162,6 +6418,9 @@ hg_bus_thread(__unused void *arg, __unused wait_result_t wr)
  				    off ? "powered off" : "did not power off (restored)",
  				    hg_rd(pmu, unused[i].off + 4u));
  			}
 +			printf("HEROLTE POWER: remaining PDs aud=%#x cam0=%#x cam1=%#x disp0=%#x disp1=%#x g3d=%#x\n",
-+			    hg_rd(pmu, 0x004u), hg_rd(pmu, 0x024u), hg_rd(pmu, 0x0a4u),
-+			    hg_rd(pmu, 0x1c4u), hg_rd(pmu, 0x1a4u), hg_rd(pmu, 0x064u));
++			    hg_rd(pmu, 0x0c4u), hg_rd(pmu, 0x024u), hg_rd(pmu, 0x0a4u),
++			    hg_rd(pmu, 0x084u), hg_rd(pmu, 0x1a4u), hg_rd(pmu, 0x064u));
  		}
  	}
  }
-@@ -6866,6 +7024,14 @@ hg_wifi_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -6866,6 +7125,14 @@ hg_wifi_thread(__unused void *arg, __unused wait_result_t wr)
  	printf("HEROLTE WIFI: bar0 %#x bar2 %#x command %#x window %#x\n", hg_rd(cfg, 0x10), hg_rd(cfg, 0x18), hg_rd(cfg, 0x04), hg_rd(cfg, 0x80));
  	hw_step("the firmware");
  	herolte_wifi_firmware(cfg);
@@ -295,9 +414,9 @@ index 019048a..ae3a934 100644
 +	hg_pcie.dbi = dbi;
 +	hg_pcie.cfg = cfg;
 +	__atomic_store_n(&hg_pcie.ready, true, __ATOMIC_RELEASE);
-+	printf("HEROLTE PCIE: L1SS ready (mode=%u, ltssm=%#x elbi0c=%#x dbi80=%#x dbi158=%#x cfgbc=%#x cfg248=%#x)\n",
++	printf("HEROLTE PCIE: L1SS ready (mode=%u, ltssm=%#x elbi0c=%#x dbi80=%#x dbi158=%#x)\n",
 +	    hg_pcie_l1ss_mode, hg_rd(elbi, 0x74u) & 0x1fu, hg_rd(elbi, 0x0cu),
-+	    hg_rd(dbi, 0x80u), hg_rd(dbi, 0x158u), hg_rd(cfg, 0xbcu), hg_rd(cfg, 0x248u));
++	    hg_rd(dbi, 0x80u), hg_rd(dbi, 0x158u));
  }
  
  static void
