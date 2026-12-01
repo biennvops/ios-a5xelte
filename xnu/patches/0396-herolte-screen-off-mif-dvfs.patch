@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
-index 42869ff..e3462c6 100644
+index 42869ff..d034002 100644
 --- a/bsd/dev/herolte_gpu.c
 +++ b/bsd/dev/herolte_gpu.c
 @@ -3644,18 +3644,31 @@ static const struct {
@@ -34,7 +34,7 @@ index 42869ff..e3462c6 100644
  
  static struct {
  	bool saved, low, broken, volt_down;
-@@ -3791,6 +3804,522 @@ hb_bus_go(bool want_low)
+@@ -3791,6 +3804,595 @@ hb_bus_go(bool want_low)
  	}
  }
  
@@ -338,16 +338,16 @@ index 42869ff..e3462c6 100644
 +	printf("HEROLTE MIF: dram_key=%#llx timing=%s pscdc=%s | phy0_b8=%#x drexp0_3c=%#x mif0_2000=%#x\n",
 +	    dram_key, timing_ok ? "ok(14x38)" : "MISS", pscdc_ok ? "ok(12x5)" : "MISS",
 +	    phy0_b8, drexp0_3c, hg_rd(hm_mif.cmu_mif[0], 0x2000u));
-+	printf("HEROLTE MIF: top 984=%#x 998=%#x 108c=%#x 388=%#x 4f8=%#x 240=%#x 248=%#x f10=%#x f1c=%#x 1000=%#x\n",
++	printf("HEROLTE MIF: top 984=%#x 998=%#x 108c=%#x 20c=%#x 22c=%#x 388=%#x 4f8=%#x 240=%#x 248=%#x f10=%#x f1c=%#x\n",
 +	    hg_rd(hm_mif.top, 0x984u), hg_rd(hm_mif.top, 0x998u), hg_rd(hm_mif.top, 0x108cu),
-+	    hg_rd(hm_mif.top, 0x388u), hg_rd(hm_mif.top, 0x4f8u), hg_rd(hm_mif.top, 0x240u),
-+	    hg_rd(hm_mif.top, 0x248u), hg_rd(hm_mif.top, 0xf10u), hg_rd(hm_mif.top, 0xf1cu),
-+	    hg_rd(hm_mif.top, 0x1000u));
-+	printf("HEROLTE MIF: mif0 600=%#x 604=%#x 608=%#x 900=%#x a08=%#x 1a08=%#x | ccore 800=%#x 900=%#x 904=%#x 1000=%#x\n",
++	    hg_rd(hm_mif.top, 0x20cu), hg_rd(hm_mif.top, 0x22cu), hg_rd(hm_mif.top, 0x388u),
++	    hg_rd(hm_mif.top, 0x4f8u), hg_rd(hm_mif.top, 0x240u), hg_rd(hm_mif.top, 0x248u),
++	    hg_rd(hm_mif.top, 0xf10u), hg_rd(hm_mif.top, 0xf1cu));
++	printf("HEROLTE MIF: pscdc 1000=%#x 1008=%#x 100c=%#x 1060=%#x 1080=%#x 1100=%#x | mif0 600=%#x 604=%#x 608=%#x a08=%#x 1a08=%#x\n",
++	    hg_rd(hm_mif.top, 0x1000u), hg_rd(hm_mif.top, 0x1008u), hg_rd(hm_mif.top, 0x100cu),
++	    hg_rd(hm_mif.top, 0x1060u), hg_rd(hm_mif.top, 0x1080u), hg_rd(hm_mif.top, 0x1100u),
 +	    hg_rd(hm_mif.cmu_mif[0], 0x600u), hg_rd(hm_mif.cmu_mif[0], 0x604u), hg_rd(hm_mif.cmu_mif[0], 0x608u),
-+	    hg_rd(hm_mif.cmu_mif[0], 0x900u), hg_rd(hm_mif.cmu_mif[0], 0xa08u), hg_rd(hm_mif.cmu_mif[0], 0x1a08u),
-+	    hg_rd(hm_mif.cmu_ccore, 0x800u), hg_rd(hm_mif.cmu_ccore, 0x900u), hg_rd(hm_mif.cmu_ccore, 0x904u),
-+	    hg_rd(hm_mif.cmu_ccore, 0x1000u));
++	    hg_rd(hm_mif.cmu_mif[0], 0xa08u), hg_rd(hm_mif.cmu_mif[0], 0x1a08u));
 +	uint32_t m_mode = 0, m_mhz = 936;
 +	PE_parse_boot_argn("heromif_dvfs", &m_mode, sizeof(m_mode));
 +	PE_parse_boot_argn("heromif_mhz", &m_mhz, sizeof(m_mhz));
@@ -387,6 +387,106 @@ index 42869ff..e3462c6 100644
 +}
 +
 +static void
++hm_mif_set_qch(bool hold_on)
++{
++	/* Samsung smc_set_qchannel(0=hold clocks on before DVFS, 1=allow auto QCH after). */
++	for (unsigned ch = 0; ch < 4u; ch++) {
++		if (hold_on) {
++			hg_wr(hm_mif.cmu_mif[ch], 0x0a08u, hg_rd(hm_mif.cmu_mif[ch], 0x0a08u) | 1u);
++			hg_wr(hm_mif.cmu_mif[ch], 0x1a08u, hg_rd(hm_mif.cmu_mif[ch], 0x1a08u) | 1u);
++		} else {
++			hg_wr(hm_mif.cmu_mif[ch], 0x1a08u, hg_rd(hm_mif.cmu_mif[ch], 0x1a08u) & ~1u);
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static bool
++hm_mif_switch_freq(uint32_t want_mhz)
++{
++	if (want_mhz == hm_mif.cur_mhz) {
++		return true;
++	}
++	/* Samsung smc_set_qchannel(0) before MIF transition so SMC never clock-gates mid-PSCDC. */
++	hm_mif_set_qch(true);
++
++	/* Return to MIF_PLL (1794 MHz) if currently on a switch clock (936 or 528 MHz). */
++	if (hm_mif.cur_mhz != 1794u) {
++		boolean_t ie = ml_set_interrupts_enabled(FALSE);
++		uint32_t nset = hm_mif.timing_set ^ 1u;
++		hm_dmc_set_dvfs(0u, nset);
++		hm_mif.timing_set = nset;
++		bool ok = hm_pscdc_trans(hm_mif.pscdc[0][3], hm_mif.pscdc[0][4], 0u, 1u, 0u,
++		    hm_mif.pscdc[0][1], hm_mif.pscdc[0][2]);
++		if (ok) {
++			(void)hb_mux_write(hm_mif.top, 0x248u, 3u, 1u);
++			hm_ccore_divs_set(hm_mif.boot_ccore_div[2], hm_mif.boot_ccore_div[0],
++			    hm_mif.boot_ccore_div[3], hm_mif.boot_ccore_div[4]);
++			hg_wr(hm_mif.drex_misc, 0x14u, 0x00200000u); /* dfsmif_trans_post */
++			for (unsigned ch = 0; ch < 4u; ch++) {
++				hg_wr(hm_mif.cmu_mif[ch], 0x2000u, 0x3f1001u);
++			}
++			(void)hm_mif_set_switch_mux(0u);
++			hg_wr(hm_mif.top, 0x998u, hg_rd(hm_mif.top, 0x998u) & ~1u);
++			hm_mif.cur_mhz = 1794u;
++		}
++		ml_set_interrupts_enabled(ie);
++		if (!ok) {
++			hm_mif_set_qch(false);
++			printf("HEROLTE MIF: PSCDC ->1794 timeout (1000=%#x)\n", hg_rd(hm_mif.top, 0x1000u));
++			hm_mif.broken = true;
++			return false;
++		}
++	}
++	if (want_mhz != 1794u && hm_mif.cur_mhz == 1794u) {
++		/* Samsung pscdc_switch(1794000, want_mhz*1000) under interrupts masked.
++		 * Note: PSCDC 0x1004 low halfword takes half-rate (sw_freq / 2000 = 468 or 264). */
++		boolean_t ie = ml_set_interrupts_enabled(FALSE);
++		hg_wr(hm_mif.top, 0x984u, hg_rd(hm_mif.top, 0x984u) | 1u); /* TOP_GATE_ACLK_PSCDC_400 */
++		hg_wr(hm_mif.top, 0x20cu, hg_rd(hm_mif.top, 0x20cu) | (1u << 12)); /* TOP_MUX_BUS3_PLL = BUS3_PLL */
++		hg_wr(hm_mif.top, 0xf10u, hg_rd(hm_mif.top, 0xf10u) & ~1u);
++		hg_wr(hm_mif.top, 0xf1cu, hg_rd(hm_mif.top, 0xf1cu) & ~(1u << 2));
++		for (unsigned ch = 0; ch < 4u; ch++) {
++			hg_wr(hm_mif.cmu_mif[ch], 0x2000u, 0x3f0000u);
++		}
++		hg_wr(hm_mif.top, 0x998u, hg_rd(hm_mif.top, 0x998u) | 1u); /* TOP_GATE_SCLK_BUS_PLL_MIF */
++		bool mux_ok = hm_mif_set_switch_mux(1u);
++		bool ok = false;
++		if (mux_ok) {
++			hg_wr(hm_mif.drex_misc, 0x14u, 0x01200000u); /* dfsmif_trans_pre */
++			if (want_mhz == 528u) {
++				hm_ccore_divs_set(2u, 5u, 11u, 7u);
++				(void)hb_mux_write(hm_mif.top, 0x248u, 3u, 2u);
++			} else {
++				hm_ccore_divs_set(1u, 3u, 7u, 7u);
++				(void)hb_mux_write(hm_mif.top, 0x248u, 3u, 0u);
++			}
++			uint32_t nset = hm_mif.timing_set ^ 1u;
++			uint32_t trow = (want_mhz == 528u) ? 8u : 12u;
++			uint32_t prow = (want_mhz == 528u) ? 8u : 5u;
++			uint32_t w2 = (want_mhz == 528u) ? 0u : 3u;
++			hm_dmc_set_dvfs(trow, nset);
++			hm_mif.timing_set = nset;
++			ok = hm_pscdc_trans(hm_mif.pscdc[prow][0], want_mhz >> 1, w2, 1u, 1u,
++			    hm_mif.pscdc[prow][1], hm_mif.pscdc[prow][2]);
++			if (ok) {
++				hm_mif.cur_mhz = want_mhz;
++			}
++		}
++		ml_set_interrupts_enabled(ie);
++		if (!mux_ok || !ok) {
++			hm_mif_set_qch(false);
++			printf("HEROLTE MIF: PSCDC 1794->%u failed (mux=%u top1000=%#x)\n",
++			    want_mhz, mux_ok ? 1u : 0u, hg_rd(hm_mif.top, 0x1000u));
++			hm_mif.broken = true;
++			return false;
++		}
++	}
++	hm_mif_set_qch(false);
++	return true;
++}
++
++static void
 +hm_mif_go(bool want_low)
 +{
 +	uint32_t mode = __atomic_load_n(&hm_mif_mode, __ATOMIC_ACQUIRE);
@@ -405,6 +505,13 @@ index 42869ff..e3462c6 100644
 +		return;
 +	}
 +
++	/* Samsung MIF->INT QoS requires INT >= 400 MHz while MIF is 1794 MHz; ensure INT is up. */
++	bool restored_bus = false;
++	if (hb_bus.low) {
++		hb_bus_go(false);
++		restored_bus = true;
++	}
++
 +	/* Inhibit Apollo C2 during atomic PSCDC DREX pause so no core resets mid-pause. */
 +	__atomic_add_fetch(&herolte_c2_inhibit, 1u, __ATOMIC_ACQ_REL);
 +	hg_msleep(2);
@@ -418,78 +525,9 @@ index 42869ff..e3462c6 100644
 +		}
 +	}
 +
-+	if (want_mhz != hm_mif.cur_mhz) {
-+		/* If changing between two switch rates (936 <-> 528), return to 1794 first so only
-+		 * Samsung's exact pscdc_switch (from MIF_PLL) and pscdc_trasition (to MIF_PLL) run. */
-+		if (hm_mif.cur_mhz != 1794u) {
-+			boolean_t ie = ml_set_interrupts_enabled(FALSE);
-+			uint32_t nset = hm_mif.timing_set ^ 1u;
-+			hm_dmc_set_dvfs(0u, nset);
-+			hm_mif.timing_set = nset;
-+			bool ok = hm_pscdc_trans(hm_mif.pscdc[0][3], hm_mif.pscdc[0][4], 0u, 1u, 0u,
-+			    hm_mif.pscdc[0][1], hm_mif.pscdc[0][2]);
-+			if (ok) {
-+				(void)hb_mux_write(hm_mif.top, 0x248u, 3u, 1u);
-+				hm_ccore_divs_set(hm_mif.boot_ccore_div[2], hm_mif.boot_ccore_div[0],
-+				    hm_mif.boot_ccore_div[3], hm_mif.boot_ccore_div[4]);
-+				hg_wr(hm_mif.drex_misc, 0x14u, 0x00200000u); /* dfsmif_trans_post */
-+				for (unsigned ch = 0; ch < 4u; ch++) {
-+					hg_wr(hm_mif.cmu_mif[ch], 0x2000u, 0x3f1001u);
-+				}
-+				(void)hm_mif_set_switch_mux(0u);
-+				hg_wr(hm_mif.top, 0x998u, hg_rd(hm_mif.top, 0x998u) & ~1u);
-+				hm_mif.cur_mhz = 1794u;
-+			}
-+			ml_set_interrupts_enabled(ie);
-+			if (!ok) {
-+				printf("HEROLTE MIF: PSCDC ->1794 timeout (1000=%#x)\n", hg_rd(hm_mif.top, 0x1000u));
-+				hm_mif.broken = true;
-+				__atomic_sub_fetch(&herolte_c2_inhibit, 1u, __ATOMIC_ACQ_REL);
-+				return;
-+			}
-+		}
-+		if (want_mhz != 1794u && hm_mif.cur_mhz == 1794u) {
-+			/* Samsung pscdc_switch(1794000, want_mhz*1000) under interrupts masked. */
-+			boolean_t ie = ml_set_interrupts_enabled(FALSE);
-+			hg_wr(hm_mif.top, 0x984u, hg_rd(hm_mif.top, 0x984u) | 1u); /* TOP_GATE_ACLK_PSCDC_400 */
-+			hg_wr(hm_mif.top, 0xf10u, hg_rd(hm_mif.top, 0xf10u) & ~1u);
-+			hg_wr(hm_mif.top, 0xf1cu, hg_rd(hm_mif.top, 0xf1cu) & ~(1u << 2));
-+			for (unsigned ch = 0; ch < 4u; ch++) {
-+				hg_wr(hm_mif.cmu_mif[ch], 0x2000u, 0x3f0000u);
-+			}
-+			hg_wr(hm_mif.top, 0x998u, hg_rd(hm_mif.top, 0x998u) | 1u); /* TOP_GATE_SCLK_BUS_PLL_MIF */
-+			bool mux_ok = hm_mif_set_switch_mux(1u);
-+			bool ok = false;
-+			if (mux_ok) {
-+				hg_wr(hm_mif.drex_misc, 0x14u, 0x01200000u); /* dfsmif_trans_pre */
-+				if (want_mhz == 528u) {
-+					hm_ccore_divs_set(2u, 5u, 11u, 7u);
-+					(void)hb_mux_write(hm_mif.top, 0x248u, 3u, 2u);
-+				} else {
-+					hm_ccore_divs_set(1u, 3u, 7u, 7u);
-+					(void)hb_mux_write(hm_mif.top, 0x248u, 3u, 0u);
-+				}
-+				uint32_t nset = hm_mif.timing_set ^ 1u;
-+				uint32_t trow = (want_mhz == 528u) ? 8u : 12u;
-+				uint32_t prow = (want_mhz == 528u) ? 8u : 5u;
-+				uint32_t w2 = (want_mhz == 528u) ? 0u : 3u;
-+				hm_dmc_set_dvfs(trow, nset);
-+				hm_mif.timing_set = nset;
-+				ok = hm_pscdc_trans(hm_mif.pscdc[prow][0], want_mhz, w2, 1u, 1u,
-+				    hm_mif.pscdc[prow][1], hm_mif.pscdc[prow][2]);
-+				if (ok) {
-+					hm_mif.cur_mhz = want_mhz;
-+				}
-+			}
-+			ml_set_interrupts_enabled(ie);
-+			if (!mux_ok || !ok) {
-+				printf("HEROLTE MIF: PSCDC 1794->%u failed (mux=%u top1000=%#x)\n",
-+				    want_mhz, mux_ok ? 1u : 0u, hg_rd(hm_mif.top, 0x1000u));
-+				hm_mif.broken = true;
-+				__atomic_sub_fetch(&herolte_c2_inhibit, 1u, __ATOMIC_ACQ_REL);
-+				return;
-+			}
-+		}
++	if (!hm_mif_switch_freq(want_mhz)) {
++		__atomic_sub_fetch(&herolte_c2_inhibit, 1u, __ATOMIC_ACQ_REL);
++		return;
 +	}
 +
 +	/* Lower voltage LAST after frequency has settled. */
@@ -497,12 +535,16 @@ index 42869ff..e3462c6 100644
 +		(void)hm_mif_set_volt(want_volt);
 +	}
 +	__atomic_sub_fetch(&herolte_c2_inhibit, 1u, __ATOMIC_ACQ_REL);
++	if (restored_bus && want_low) {
++		hb_bus_go(true);
++	}
 +
 +	static uint32_t mif_logs;
 +	if (mif_logs < 16u) {
 +		mif_logs++;
-+		printf("HEROLTE MIF: -> %u MHz (vdd_mif %#x, set=%u)\n",
-+		    hm_mif.cur_mhz, hm_mif.cur_volt, hm_mif.timing_set);
++		printf("HEROLTE MIF: -> %u MHz (vdd_mif %#x, set=%u, mif0_608=%#x, top240=%#x, top388=%#x)\n",
++		    hm_mif.cur_mhz, hm_mif.cur_volt, hm_mif.timing_set,
++		    hg_rd(hm_mif.cmu_mif[0], 0x608u), hg_rd(hm_mif.top, 0x240u), hg_rd(hm_mif.top, 0x388u));
 +	}
 +}
 +
@@ -541,23 +583,54 @@ index 42869ff..e3462c6 100644
 +		__asm__ volatile ("dsb sy" ::: "memory");
 +		ml_set_interrupts_enabled(ie);
 +		printf("HEROLTE MIF TEST 3: hm_dmc_set_dvfs(12,1) dry-run ok (phy0_b8=%#x)\n", b8);
-+	} else if (val == 4) {
-+		for (unsigned ch = 0; ch < 4u; ch++) {
-+			uint32_t g = hg_rd(hm_mif.cmu_mif[ch], 0x900u);
-+			hg_wr(hm_mif.cmu_mif[ch], 0x900u, g | 0x300u);
++	} else if (val == 5 || val == 6 || val == 7) {
++		uint32_t target = (val == 5) ? 936u : (val == 7) ? 528u : 1794u;
++		bool ok = hm_mif_switch_freq(target);
++		printf("HEROLTE MIF TEST %d: -> %u MHz ok=%u | mif0_608=%#x top240=%#x top388=%#x phy0_b8=%#x top1000=%#x\n",
++		    val, hm_mif.cur_mhz, ok ? 1u : 0u,
++		    hg_rd(hm_mif.cmu_mif[0], 0x608u), hg_rd(hm_mif.top, 0x240u),
++		    hg_rd(hm_mif.top, 0x388u), hg_rd(hm_mif.phy[0], 0xb8u), hg_rd(hm_mif.top, 0x1000u));
++	} else if (val == 8) {
++		/* CCORE-only PSCDC test (bit 31 only, no MIF pause/switch). */
++		boolean_t ie = ml_set_interrupts_enabled(FALSE);
++		hg_wr(hm_mif.cmu_ccore, 0x1000u, 1u);
++		hg_wr(hm_mif.top, 0x1004u, (528u << 16) | 897u);
++		hg_wr(hm_mif.top, 0x1010u, 0x80010000u);
++		hg_wr(hm_mif.top, 0x1014u, 0x80000000u);
++		hg_wr(hm_mif.top, 0x1018u, 0x80021000u);
++		hg_wr(hm_mif.top, 0x101cu, 0u);
++		__asm__ volatile ("dsb sy" ::: "memory");
++		hg_wr(hm_mif.top, 0x1000u, 0x80000000u);
++		bool ok = false;
++		for (unsigned t = 0; t < 200000u; t++) {
++			if ((hg_rd(hm_mif.top, 0x1000u) & 0x80000000u) == 0u) { ok = true; break; }
++			__asm__ volatile("yield");
 +		}
-+		printf("HEROLTE MIF TEST 4: mif0_900=%#x drex14=%#x\n",
-+		    hg_rd(hm_mif.cmu_mif[0], 0x900u), hg_rd(hm_mif.drex_misc, 0x14u));
++		uint32_t t240 = hg_rd(hm_mif.top, 0x240u);
++		/* Restore CCORE_800 mux to 4 (BUS3_PLL/2). */
++		hg_wr(hm_mif.top, 0x1010u, 0x80010000u);
++		hg_wr(hm_mif.top, 0x1014u, 0x80004000u);
++		hg_wr(hm_mif.top, 0x1018u, 0x80021000u);
++		hg_wr(hm_mif.top, 0x101cu, 0u);
++		__asm__ volatile ("dsb sy" ::: "memory");
++		hg_wr(hm_mif.top, 0x1000u, 0x80000000u);
++		for (unsigned t = 0; t < 200000u; t++) {
++			if ((hg_rd(hm_mif.top, 0x1000u) & 0x80000000u) == 0u) { break; }
++			__asm__ volatile("yield");
++		}
++		ml_set_interrupts_enabled(ie);
++		printf("HEROLTE MIF TEST 8 (CCORE-only PSCDC): ok=%u mid240=%#x restored240=%#x top1000=%#x\n",
++		    ok ? 1u : 0u, t240, hg_rd(hm_mif.top, 0x240u), hg_rd(hm_mif.top, 0x1000u));
 +	}
 +	return 0;
 +}
 +SYSCTL_PROC(_kern, OID_AUTO, herolte_mif_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-+    NULL, 0, herolte_mif_test_sysctl, "I", "Step-by-step MIF register test (1..4)");
++    NULL, 0, herolte_mif_test_sysctl, "I", "Step-by-step MIF register test (1..8)");
 +
  static void
  ha_apollo_go(bool want_low)
  {
-@@ -3956,6 +4485,7 @@ hg_cpu_up(void)
+@@ -3956,6 +4558,7 @@ hg_cpu_up(void)
  		printf("HEROLTE BUS: screen-off dvfs_int lv14 ready (mode=%u, 17 clks, vdd_int %#x -> %#x%s)\n",
  		    hb_bus_mode, hb_bus.boot_volt, hb_bus.volt_ok ? hb_bus.low_volt : hb_bus.boot_volt,
  		    hb_bus.volt_ok ? "" : " clk-only");
@@ -565,23 +638,23 @@ index 42869ff..e3462c6 100644
  		vm_offset_t pmu_c = ml_io_map(0x105c0000u, 0x4000);
  		if (pmu_c) {
  			for (unsigned cpu = 0; cpu < 4; cpu++) {
-@@ -4247,6 +4777,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
- 			gov_quiet_ms = 0;
+@@ -4248,6 +4851,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
  		}
  		if (!screen_off || wake_boost) {
-+			hm_mif_go(false);
  			hb_bus_go(false);
++			hm_mif_go(false);
  		}
  		if (mngs_off_mask != 0 && (!screen_off || wake_boost)) {
-@@ -4340,6 +4871,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			extern kern_return_t processor_start(struct processor *);
+@@ -4339,6 +4943,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 		}
  		if (screen_off && !wake_boost) {
  			extern void herolte_c2_sample_pmu(void);
- 			hb_bus_go(true);
 +			hm_mif_go(true);
+ 			hb_bus_go(true);
  			herolte_c2_sample_pmu();
  		}
- 		poll_ms = (screen_off && !wake_boost && (hc.broken || rate == 4) &&
-@@ -4351,9 +4883,9 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -4351,9 +4956,9 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
  			    uint64_t res_ms_out[4], uint32_t pmu_off_out[4], int32_t *last_rc_out);
  			last_log = now;
  			int b = herolte_fg_temp_dc;
@@ -593,7 +666,7 @@ index 42869ff..e3462c6 100644
  			uint64_t c2e[4], c2r[4], c2a[4], c2ms[4];
  			uint32_t c2p[4];
  			int32_t c2rc = 0;
-@@ -6291,12 +6823,6 @@ hg_wifi_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -6291,12 +6896,6 @@ hg_wifi_thread(__unused void *arg, __unused wait_result_t wr)
  	herolte_wifi_firmware(cfg);
  }
  
