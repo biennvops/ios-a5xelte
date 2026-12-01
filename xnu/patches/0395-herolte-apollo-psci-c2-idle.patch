@@ -284,7 +284,7 @@ index 3de8bcc..37e4c37 100644
 +
 +	uint32_t valid = 0;
 +	for (unsigned i = 0; i < 4u; i++) {
-+		vm_offset_t pa = CpuDataEntries[i].cpu_data_paddr;
++		vm_offset_t pa = (vm_offset_t)CpuDataEntries[i].cpu_data_paddr;
 +		cpu_data_t *va = CpuDataEntries[i].cpu_data_vaddr;
 +		if (pa != 0 && va != NULL && phystokv(pa) == (vm_offset_t)va &&
 +		    va->cpu_phys_id == (0x100u + i) && va->cpu_reset_handler == rpa) {
