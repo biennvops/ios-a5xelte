@@ -1,0 +1,617 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 3c9406d..42869ff 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -3647,6 +3647,15 @@ static const struct {
+ static uint32_t hb_bus_mode = 2;
+ SYSCTL_UINT(_kern, OID_AUTO, herolte_bus_dvfs, CTLFLAG_RW | CTLFLAG_LOCKED, &hb_bus_mode, 0,
+     "Screen-off INT/BUS DVFS: 0=off, 1=clocks only, 2=clocks+vdd_int");
++extern uint32_t herolte_c2_mode;
++extern uint32_t herolte_c2_mask;
++extern uint32_t herolte_c2_min_us;
++SYSCTL_UINT(_kern, OID_AUTO, herolte_c2, CTLFLAG_RW | CTLFLAG_LOCKED, &herolte_c2_mode, 0,
++    "Apollo PSCI CPU_SUSPEND C2 mode: 0=off, 1=screen-off, 2=always");
++SYSCTL_UINT(_kern, OID_AUTO, herolte_c2_mask, CTLFLAG_RW | CTLFLAG_LOCKED, &herolte_c2_mask, 0,
++    "Apollo PSCI C2 CPU bitmask (0x0e=cpu1..3, 0x0f=cpu0..3)");
++SYSCTL_UINT(_kern, OID_AUTO, herolte_c2_min_us, CTLFLAG_RW | CTLFLAG_LOCKED, &herolte_c2_min_us, 0,
++    "Apollo PSCI C2 min idle residency in us");
+ 
+ static struct {
+ 	bool saved, low, broken, volt_down;
+@@ -4329,18 +4338,31 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			}
+ 		}
+ 		if (screen_off && !wake_boost) {
++			extern void herolte_c2_sample_pmu(void);
+ 			hb_bus_go(true);
++			herolte_c2_sample_pmu();
+ 		}
+ 		poll_ms = (screen_off && !wake_boost && (hc.broken || rate == 4) &&
+ 		    (!g3d_dvfs || ((!hg_g3d_dvfs_ok || hg_g3d_is_low) && (!hg_pdidle_on || hg_g3d_pd_off || hg_up_state != 1)))) ? 1000u : 200u;
+ 		uint64_t since = 0;
+ 		absolutetime_to_nanoseconds(now - last_log, &since);
+ 		if (last_log == 0 || since > 60ull * NSEC_PER_SEC) {
++			extern void herolte_c2_get_stats(uint64_t enter_out[4], uint64_t resume_out[4], uint64_t early_out[4],
++			    uint64_t res_ms_out[4], uint32_t pmu_off_out[4], int32_t *last_rc_out);
+ 			last_log = now;
+ 			int b = herolte_fg_temp_dc;
+ 			printf("HEROLTE POWER: SoC %d C (big %d, little %d, GPU %d, ISP %d; most %d), battery reg %d.%u C, Mongoose %s, bus %s, screen %s, "
+ 			    "switches %u\n", top, c[0], c[1], c[2], c[3], seen_max, b / 10, (unsigned)(b < 0 ? -b : b) % 10,
+ 			    hc.high ? "up" : "down", hb_bus.low ? "low" : "boot", off ? "off" : "on", gov_switches);
++			uint64_t c2e[4], c2r[4], c2a[4], c2ms[4];
++			uint32_t c2p[4];
++			int32_t c2rc = 0;
++			herolte_c2_get_stats(c2e, c2r, c2a, c2ms, c2p, &c2rc);
++			printf("HEROLTE C2: mode=%u mask=%#x rc=%d | ent=%llu/%llu/%llu/%llu res=%llu/%llu/%llu/%llu early=%llu/%llu/%llu/%llu | ms=%llu/%llu/%llu/%llu | pmu_off=%u/%u/%u/%u\n",
++			    herolte_c2_mode, herolte_c2_mask, c2rc,
++			    c2e[0], c2e[1], c2e[2], c2e[3],
++			    c2r[0], c2r[1], c2r[2], c2r[3], c2a[0], c2a[1], c2a[2], c2a[3],
++			    c2ms[0], c2ms[1], c2ms[2], c2ms[3], c2p[0], c2p[1], c2p[2], c2p[3]);
+ 			if (gov) {
+ 				printf("HEROLTE POWER: governor: low %u ms of the last minute; big cluster busy min %u mean %u max %u%%, %u ticks a "
+ 				    "sample\n", gov_low_ms, gov_n ? gov_min : 0, gov_n ? gov_sum / gov_n : 0, gov_max, gov_n ? gov_ticks / gov_n : 0);
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index ca6e0f2..f4fac33 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -24,8 +24,38 @@ extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
+ /* kern/sched_prim.h declares it for MACH_KERNEL_PRIVATE only. */
+ extern "C" processor_t thread_bind(processor_t processor);
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" uint32_t herolte_c2_init(uint32_t entry_pa, uint32_t *valid_out, uint32_t *mct_out, uint32_t *mode_out, uint32_t *mask_out, uint32_t *min_us_out);
+ /* Free page in the first DRAM bank, below the loader log page 0x8ffff000. */
+ #define HEROLTE_SMP_TRAMPOLINE_PA 0x8fffe000u
++
++static vm_offset_t
++sweet_install_trampoline(bool log_it)
++{
++	vm_offset_t entry = ml_static_vtop((vm_offset_t)&sweet_secondary_entry);
++	if (entry >> 32) {
++		static vm_offset_t trampoline;
++		if (trampoline == 0) {
++			trampoline = ml_io_map(HEROLTE_SMP_TRAMPOLINE_PA, PAGE_SIZE);
++		}
++		volatile uint32_t *code = (volatile uint32_t *)trampoline;
++		code[0] = 0x58000050;   /* ldr x16, #8 */
++		code[1] = 0xd61f0200;   /* br x16 */
++		code[2] = (uint32_t)entry;
++		code[3] = (uint32_t)((uint64_t)entry >> 32);
++		__builtin_arm_dsb(DSB_SY);
++		__asm__ volatile("ic iallu; dsb sy; isb" ::: "memory");
++		if (log_it) {
++			static uint32_t tramp_logged;
++			if (tramp_logged < 8) {
++				tramp_logged++;
++				IOLog("A5XELTE CPU: entry 0x%llx via trampoline 0x%x\n",
++				    (uint64_t)entry, HEROLTE_SMP_TRAMPOLINE_PA);
++			}
++		}
++		entry = HEROLTE_SMP_TRAMPOLINE_PA;
++	}
++	return entry;
++}
+ #endif
+ #if defined(A5XELTE)
+ extern "C" void a5xelte_send_self_ipi(void);
+@@ -271,6 +301,13 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 		    i, cpu_number(), ns / 1000);
+ 	}
+ 	thread_bind(PROCESSOR_NULL);
++	{
++		vm_offset_t c2_entry = sweet_install_trampoline(false);
++		uint32_t valid = 0, mct_spis = 0, mode = 0, mask = 0, min_us = 0;
++		uint32_t ok = herolte_c2_init((uint32_t)c2_entry, &valid, &mct_spis, &mode, &mask, &min_us);
++		IOLog("HEROLTE C2: init=%u mode=%u mask=%#x min_us=%u entry=%#x valid=%#x mct_spis=%#x\n",
++		    ok, mode, mask, min_us, (uint32_t)c2_entry, valid, mct_spis);
++	}
+ #endif
+ 	thread_terminate(current_thread());
+ }
+@@ -373,32 +410,10 @@ SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+ 	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) != 0) {
+ 		panic(CPU_PORT_NAME " CPU: cpu=%u unsupported restart", getCPUNumber());
+ 	}
+-	vm_offset_t entry = ml_static_vtop((vm_offset_t)&sweet_secondary_entry);
+ #if defined(HEROLTE)
+-	/* With RAM in the second DRAM bank (0x880000000) CPU_ON returns 0 but
+-	 * the core never arrives: the firmware keeps a 32-bit entry address.
+-	 * Enter through a trampoline in the first bank instead, next to the
+-	 * loader's log page (shim/herolte): ldr x16, =entry; br x16. x0 (the
+-	 * context id) is left for sweet_secondary_entry. */
+-	if (entry >> 32) {
+-		static vm_offset_t trampoline;
+-		if (trampoline == 0) {
+-			trampoline = ml_io_map(HEROLTE_SMP_TRAMPOLINE_PA, PAGE_SIZE);
+-		}
+-		volatile uint32_t *code = (volatile uint32_t *)trampoline;
+-		code[0] = 0x58000050;   /* ldr x16, #8 */
+-		code[1] = 0xd61f0200;   /* br x16 */
+-		code[2] = (uint32_t)entry;
+-		code[3] = (uint32_t)((uint64_t)entry >> 32);
+-		__builtin_arm_dsb(DSB_SY);
+-		static uint32_t tramp_logged;
+-		if (tramp_logged < 8) {
+-			tramp_logged++;
+-			IOLog(CPU_PORT_NAME " CPU: cpu=%u entry 0x%llx via trampoline 0x%x\n",
+-			    getCPUNumber(), (uint64_t)entry, HEROLTE_SMP_TRAMPOLINE_PA);
+-		}
+-		entry = HEROLTE_SMP_TRAMPOLINE_PA;
+-	}
++	vm_offset_t entry = sweet_install_trampoline(true);
++#else
++	vm_offset_t entry = ml_static_vtop((vm_offset_t)&sweet_secondary_entry);
+ #endif
+ 	static uint32_t psci_logged;
+ 	bool log_on = (psci_logged < 16);
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 195967c..2b38f13 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -844,6 +844,11 @@ arm_init_idle_cpu(
+ 		arm_debug_set(NULL);
+ 	}
+ 
++#if defined(HEROLTE)
++	extern void herolte_c2_resume(cpu_data_t *cpu_data_ptr);
++	herolte_c2_resume(cpu_data_ptr);
++#endif
++
+ 	fiq_context_init(FALSE);
+ 
+ 	cpu_idle_exit(TRUE);
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 3de8bcc..37e4c37 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -482,6 +482,322 @@ wfe_to_deadline_or_interrupt(uint32_t cid, uint64_t wfe_deadline, cpu_data_t *cd
+ 	return ipending || (nirqc != irqc);
+ }
+ 
++#if defined(HEROLTE)
++/*
++ * (0395) Exynos 8890 Apollo (cpu 0..3) C2 core power-gating via PSCI 0.1 CPU_SUSPEND
++ * (0xc4000001, state_id = 0x10000 from stock Samsung DTB) + MCT local timers L0..L3
++ * (0x101c0300..0x600, 13 MHz, GIC SPIs 117..120) since CNTV powers down in C2.
++ */
++extern volatile uint64_t herolte_screen_off_at;
++extern bool herolte_gic_route_spi(uint32_t intid, unsigned int logical);
++extern void a5xelte_gic_cpu_restore(void);
++
++uint32_t herolte_c2_mode = 1;           /* 0=off, 1=screen-off only, 2=always on cpu 0..3 */
++uint32_t herolte_c2_mask = 0x0eu;       /* default cpu 1..3; sysctl kern.herolte_c2_mask=0xf adds cpu 0 */
++uint32_t herolte_c2_min_us = 750u;      /* stock DTB cpu-sleep-boot min-residency-us (0x2ee) */
++
++static volatile uint32_t hc2_ready;
++static uint32_t hc2_valid_mask;
++static uint32_t hc2_entry_pa;
++static vm_offset_t hc2_resume_pa;
++static vm_offset_t hc2_pmu;
++static vm_offset_t hc2_mct;
++static uint64_t hc2_enter[4], hc2_resume[4], hc2_early[4], hc2_res_ticks[4], hc2_enter_at[4];
++static uint32_t hc2_pmu_off_hits[4];
++static volatile int32_t hc2_last_rc;
++
++static inline uint32_t
++hc2_rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++hc2_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(base + off) = val;
++}
++
++static void
++herolte_mct_write(uint32_t off, uint32_t val)
++{
++	hc2_wr(hc2_mct, off, val);
++	if (off >= 0x300u) {
++		uint32_t sub = off & 0xffu;
++		uint32_t wbit = (sub == 0x00u) ? 0x1u : (sub == 0x08u) ? 0x2u : (sub == 0x20u) ? 0x8u : 0u;
++		if (wbit) {
++			uint32_t wstat = (off & ~0xffu) + 0x40u;
++			for (unsigned i = 0; i < 20000u; i++) {
++				if (hc2_rd(hc2_mct, wstat) & wbit) {
++					hc2_wr(hc2_mct, wstat, wbit);
++					break;
++				}
++				__asm__ volatile("yield");
++			}
++		}
++	}
++	__builtin_arm_dsb(DSB_SY);
++}
++
++static void
++herolte_mct_stop(uint32_t cpu)
++{
++	if (!hc2_mct || cpu >= 4u) {
++		return;
++	}
++	uint32_t base = 0x300u + cpu * 0x100u;
++	hc2_wr(hc2_mct, base + 0x30u, 1u); /* L_INT_CSTAT clear */
++	hc2_wr(hc2_mct, base + 0x34u, 0u); /* L_INT_ENB disable */
++	if (hc2_rd(hc2_mct, base + 0x20u) & 0x3u) {
++		herolte_mct_write(base + 0x20u, 0u); /* L_TCON stop */
++	}
++	hc2_wr(hc2_mct, base + 0x30u, 1u); /* L_INT_CSTAT clear again after stop */
++	__builtin_arm_dsb(DSB_SY);
++}
++
++static void
++herolte_mct_arm(uint32_t cpu, uint32_t ticks)
++{
++	uint32_t base = 0x300u + cpu * 0x100u;
++	hc2_wr(hc2_mct, base + 0x30u, 1u);
++	herolte_mct_write(base + 0x08u, (ticks & 0x7fffffffu) | 0x80000000u); /* L_ICNTB + manual update */
++	hc2_wr(hc2_mct, base + 0x34u, 1u);                                    /* L_INT_ENB */
++	herolte_mct_write(base + 0x20u, 0x3u);                                /* L_TCON oneshot */
++}
++
++void herolte_mct_irq(uint32_t cpu);
++void
++herolte_mct_irq(uint32_t cpu)
++{
++	herolte_mct_stop(cpu);
++}
++
++uint32_t herolte_c2_init(uint32_t entry_pa, uint32_t *valid_out, uint32_t *mct_out,
++    uint32_t *mode_out, uint32_t *mask_out, uint32_t *min_us_out);
++uint32_t
++herolte_c2_init(uint32_t entry_pa, uint32_t *valid_out, uint32_t *mct_out,
++    uint32_t *mode_out, uint32_t *mask_out, uint32_t *min_us_out)
++{
++	uint32_t mode = 1, mask = 0x0eu, min_us = 750u;
++	PE_parse_boot_argn("heroc2", &mode, sizeof(mode));
++	PE_parse_boot_argn("heroc2_mask", &mask, sizeof(mask));
++	PE_parse_boot_argn("heroc2_min_us", &min_us, sizeof(min_us));
++	if (min_us < 200u) {
++		min_us = 200u;
++	}
++	mask &= 0x0fu;
++	herolte_c2_mode = mode;
++	herolte_c2_mask = mask;
++	herolte_c2_min_us = min_us;
++	if (mode_out) { *mode_out = mode; }
++	if (mask_out) { *mask_out = mask; }
++	if (min_us_out) { *min_us_out = min_us; }
++
++	vm_offset_t rpa = ml_static_vtop((vm_offset_t)&resume_idle_cpu);
++	hc2_resume_pa = rpa;
++	hc2_entry_pa = entry_pa;
++
++	uint32_t valid = 0;
++	for (unsigned i = 0; i < 4u; i++) {
++		vm_offset_t pa = CpuDataEntries[i].cpu_data_paddr;
++		cpu_data_t *va = CpuDataEntries[i].cpu_data_vaddr;
++		if (pa != 0 && va != NULL && phystokv(pa) == (vm_offset_t)va &&
++		    va->cpu_phys_id == (0x100u + i) && va->cpu_reset_handler == rpa) {
++			valid |= (1u << i);
++			CleanPoC_DcacheRegion_Force((vm_offset_t)va, sizeof(cpu_data_t));
++		}
++	}
++	extern uint8_t bootstrap_pagetables[BOOTSTRAP_TABLE_SIZE];
++	CleanPoC_DcacheRegion_Force((vm_offset_t)CpuDataEntries, sizeof(CpuDataEntries));
++	CleanPoC_DcacheRegion_Force((vm_offset_t)&ResetHandlerData, sizeof(ResetHandlerData));
++	CleanPoC_DcacheRegion_Force((vm_offset_t)BootArgs, sizeof(*BootArgs));
++	CleanPoC_DcacheRegion_Force((vm_offset_t)&sysreg_restore, sizeof(sysreg_restore));
++	CleanPoC_DcacheRegion_Force((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep));
++	CleanPoC_DcacheRegion_Force((vm_offset_t)bootstrap_pagetables, BOOTSTRAP_TABLE_SIZE);
++	__builtin_arm_dsb(DSB_SY);
++
++	hc2_pmu = ml_io_map(0x105c0000u, 0x4000u);
++	hc2_mct = ml_io_map(0x101c0000u, 0x1000u);
++	uint32_t mct_spis = 0;
++	if (hc2_pmu && hc2_mct && (hc2_rd(hc2_mct, 0x240u) & 0x100u)) {
++		for (unsigned i = 0; i < 4u; i++) {
++			uint32_t b = 0x2200u + i * 0x80u;
++			/* Samsung pwrcal_syspwr_init: USE_STANDBYWFI | ENABLE_AUTOMATIC_WAKEUP | USE_SC_FEEDBACK */
++			uint32_t opt = hc2_rd(hc2_pmu, b + 8u);
++			hc2_wr(hc2_pmu, b + 8u, (opt & 0x30ed6dc9u) | 0x10010109u);
++			uint32_t dur = hc2_rd(hc2_pmu, b + 0x10u);
++			hc2_wr(hc2_pmu, b + 0x10u, (dur & ~0x00000ff0u) | 0x00000330u);
++
++			herolte_mct_stop(i);
++			herolte_mct_write(0x300u + i * 0x100u, 1u); /* L_TCNTB = 1 -> 26 MHz / 2 = 13 MHz */
++			if (herolte_gic_route_spi(117u + i, i)) {
++				mct_spis |= (1u << i);
++			}
++		}
++		__builtin_arm_dsb(DSB_SY);
++	}
++	valid &= mct_spis;
++	hc2_valid_mask = valid;
++	if (valid_out) { *valid_out = valid; }
++	if (mct_out) { *mct_out = mct_spis; }
++	if (valid != 0 && entry_pa != 0) {
++		__atomic_store_n(&hc2_ready, 1u, __ATOMIC_RELEASE);
++		return 1u;
++	}
++	return 0u;
++}
++
++static bool
++herolte_cpu_try_c2(cpu_data_t *cpu_data_ptr)
++{
++	if (!__atomic_load_n(&hc2_ready, __ATOMIC_ACQUIRE)) {
++		return false;
++	}
++	unsigned int cpu = (unsigned int)cpu_data_ptr->cpu_number;
++	if (cpu >= 4u) {
++		return false;
++	}
++	uint32_t mode = __atomic_load_n(&herolte_c2_mode, __ATOMIC_ACQUIRE);
++	uint32_t mask = __atomic_load_n(&herolte_c2_mask, __ATOMIC_ACQUIRE);
++	if (mode == 0 || !(mask & hc2_valid_mask & (1u << cpu))) {
++		return false;
++	}
++	if (cpu_data_ptr->cpu_reset_handler != hc2_resume_pa) {
++		return false;
++	}
++	uint64_t now = mach_absolute_time();
++	if (mode == 1) {
++		uint64_t off_at = __atomic_load_n(&herolte_screen_off_at, __ATOMIC_ACQUIRE);
++		if (off_at == 0 || now <= off_at || (now - off_at) < 3ULL * 26000000ULL) {
++			return false;
++		}
++	}
++	if (__builtin_arm_rsr64("ISR_EL1") != 0) {
++		return false;
++	}
++	uint64_t deadline = cpu_data_ptr->rtcPop;
++	uint64_t rem = 0;
++	if (deadline != EndOfAllTime) {
++		if (deadline <= now) {
++			return false;
++		}
++		rem = deadline - now;
++		uint64_t min_ticks = (uint64_t)__atomic_load_n(&herolte_c2_min_us, __ATOMIC_ACQUIRE) * 26ULL;
++		if (rem < min_ticks) {
++			return false;
++		}
++	}
++	CleanPoC_DcacheRegion_Force((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t));
++	if (cpu_data_ptr->cpu_active_thread && cpu_data_ptr->cpu_active_thread->machine.kpcb) {
++		CleanPoC_DcacheRegion_Force((vm_offset_t)cpu_data_ptr->cpu_active_thread->machine.kpcb, 256);
++	}
++	__builtin_arm_dsb(DSB_SY);
++
++	/* Mask local CNTV (powers off in C2) and arm SoC-level MCT L(cpu) if a timer deadline is set. */
++	__builtin_arm_wsr64("CNTV_CTL_EL0", 2ULL);
++	__builtin_arm_isb(ISB_SY);
++	if (deadline != EndOfAllTime) {
++		uint64_t wake26 = rem > 2340ULL ? (rem - 2340ULL) : 100ULL; /* subtract 90 us exit latency */
++		uint64_t mct_ticks = wake26 >> 1;                           /* 26 MHz -> 13 MHz */
++		if (mct_ticks < 16ULL) {
++			mct_ticks = 16ULL;
++		} else if (mct_ticks > 0x7fffffffULL) {
++			mct_ticks = 0x7fffffffULL;
++		}
++		herolte_mct_arm(cpu, (uint32_t)mct_ticks);
++	}
++	if (__builtin_arm_rsr64("ISR_EL1") != 0) {
++		herolte_mct_stop(cpu);
++		__builtin_arm_wsr64("CNTV_CTL_EL0", 1ULL);
++		__builtin_arm_isb(ISB_SY);
++		return false;
++	}
++
++	uint32_t pmu_off = 0x2200u + cpu * 0x80u;
++	hc2_wr(hc2_pmu, pmu_off, hc2_rd(hc2_pmu, pmu_off) & ~0xfu); /* exynos_cpu_down */
++	__builtin_arm_dsb(DSB_SY);
++
++	hc2_enter_at[cpu] = mach_absolute_time();
++	hc2_enter[cpu]++;
++
++	register uint64_t x0 __asm__("x0") = 0xC4000001ULL; /* PSCI CPU_SUSPEND */
++	register uint64_t x1 __asm__("x1") = 0x00010000ULL; /* state_id = 0x10000 (C2 core power-down) */
++	register uint64_t x2 __asm__("x2") = (uint64_t)hc2_entry_pa;
++	register uint64_t x3 __asm__("x3") = (uint64_t)cpu;
++	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
++	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++	    "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
++
++	/* Early wakeup / aborted suspend: restore PMU LOCAL_PWR_CFG, TLB, MCT, CNTV. */
++	hc2_wr(hc2_pmu, pmu_off, hc2_rd(hc2_pmu, pmu_off) | 0xfu);
++	__asm__ volatile("dsb ishst; tlbi vmalle1is; dsb ish; isb" ::: "memory");
++	herolte_mct_stop(cpu);
++	__builtin_arm_wsr64("CNTV_CTL_EL0", 1ULL);
++	__builtin_arm_isb(ISB_SY);
++	hc2_early[cpu]++;
++	if ((int32_t)x0 != 0) {
++		hc2_last_rc = (int32_t)x0;
++	}
++	return true;
++}
++
++void herolte_c2_resume(cpu_data_t *cpu_data_ptr);
++void
++herolte_c2_resume(cpu_data_t *cpu_data_ptr)
++{
++	unsigned int cpu = (unsigned int)cpu_data_ptr->cpu_number;
++	if (cpu < 4u && hc2_pmu) {
++		uint32_t pmu_off = 0x2200u + cpu * 0x80u;
++		uint32_t cfg = hc2_rd(hc2_pmu, pmu_off);
++		if ((cfg & 0xfu) != 0xfu) {
++			hc2_wr(hc2_pmu, pmu_off, cfg | 0xfu);
++		}
++		herolte_mct_stop(cpu);
++		uint64_t now = mach_absolute_time();
++		uint64_t ent = hc2_enter_at[cpu];
++		if (ent != 0 && now > ent) {
++			hc2_res_ticks[cpu] += (now - ent);
++		}
++		hc2_resume[cpu]++;
++	}
++	a5xelte_gic_cpu_restore();
++	/* Unconditionally reprogram CNTV_TVAL_EL0 (CNTV_CVAL_EL0 reset to 0) before fiq_context_init(). */
++	ClearIdlePop(FALSE);
++}
++
++void herolte_c2_sample_pmu(void);
++void
++herolte_c2_sample_pmu(void)
++{
++	if (!hc2_pmu || !__atomic_load_n(&hc2_ready, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	for (unsigned i = 0; i < 4u; i++) {
++		if ((hc2_rd(hc2_pmu, 0x2204u + i * 0x80u) & 0xfu) == 0u) {
++			hc2_pmu_off_hits[i]++;
++		}
++	}
++}
++
++void herolte_c2_get_stats(uint64_t enter_out[4], uint64_t resume_out[4], uint64_t early_out[4],
++    uint64_t res_ms_out[4], uint32_t pmu_off_out[4], int32_t *last_rc_out);
++void
++herolte_c2_get_stats(uint64_t enter_out[4], uint64_t resume_out[4], uint64_t early_out[4],
++    uint64_t res_ms_out[4], uint32_t pmu_off_out[4], int32_t *last_rc_out)
++{
++	for (unsigned i = 0; i < 4u; i++) {
++		enter_out[i] = hc2_enter[i];
++		resume_out[i] = hc2_resume[i];
++		early_out[i] = hc2_early[i];
++		res_ms_out[i] = hc2_res_ticks[i] / 26000ULL;
++		pmu_off_out[i] = hc2_pmu_off_hits[i];
++	}
++	if (last_rc_out) {
++		*last_rc_out = hc2_last_rc;
++	}
++}
++#endif /* HEROLTE */
++
+ /*
+  *	Routine:	cpu_idle
+  *	Function:
+@@ -589,12 +905,19 @@ cpu_idle(void)
+ 		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
+ 		typhoon_prepare_for_wfi();
+ #endif
++#if defined(HEROLTE)
++		if (!herolte_cpu_try_c2(cpu_data_ptr)) {
++			__builtin_arm_dsb(DSB_SY);
++			__builtin_arm_wfi();
++		}
++#else
+ 		__builtin_arm_dsb(DSB_SY);
+ #if HAS_RETENTION_STATE
+ 		arm64_retention_wfi();
+ #else
+ 		__builtin_arm_wfi();
+ #endif
++#endif
+ 
+ #if defined(APPLETYPHOON)
+ 		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 49883fc..bc15ca7 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1910,6 +1910,16 @@ sleh_irq(arm_saved_state_t *state)
+ 		__builtin_arm_isb(ISB_SY);
+ 		cpu_signal_handler();
+ #if defined(HEROLTE)
++	} else if (intid >= 117 && intid <= 120) {
++		/* (0395) Exynos 8890 MCT local timers L0..L3 wake Apollo cpu 0..3 from PSCI C2. */
++		extern void herolte_mct_irq(uint32_t cpu);
++		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
++		herolte_mct_irq(intid - 117);
++		cdp->cpu_decrementer = -1;
++		INTERRUPT_MASKED_DEBUG_START(rtclock_intr, DBG_INTR_TYPE_TIMER);
++		rtclock_intr(TRUE);
++		INTERRUPT_MASKED_DEBUG_END();
++		A5_IRQ_EOI(iar);
+ 	} else if (intid >= 256 && intid <= 258) {
+ 		/* Note FE (0415): the Mali's job/MMU/GPU lines wake the thread waiting for its job (herolte_gpu.c). */
+ 		extern void herolte_gpu_irq(uint32_t intid);
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 00b0198..5c9cafa 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -892,6 +892,7 @@ common_start:
+ 	isb		sy
+ 
+ #if defined(A5XELTE)
++	cbnz	x21, La5_skip_mmu_fb
+ 	/* Blue block: the 4 KiB MMU is active and the framebuffer alias works. */
+ 	MOV64	x10, (A5XELTE_FB_PA+120*A5XELTE_FB_STRIDE+960)
+ 	MOV64	x11, 0xff0000ff
+@@ -915,6 +916,7 @@ La5_mmu_pixel:
+ 	mov	x2, #288
+ 	bl	La5_draw_text
+ 	mov	lr, x17
++La5_skip_mmu_fb:
+ #endif
+ 
+ #if !VMAPPLE && !defined(SWEET)
+@@ -936,6 +938,7 @@ La5_mmu_pixel:
+ #endif
+ 
+ #if defined(A5XELTE)
++	cbnz	x21, La5_skip_fp_fb
+ 	/* fp_enabled: write directly to the DECON scanout alias. */
+ 	MOV64	x10, (A5XELTE_FB_PA+152*A5XELTE_FB_STRIDE+960)
+ 	MOV64	x11, 0xff00ffff
+@@ -952,6 +955,7 @@ La5_fp_enabled_pixel:
+ 	subs	x12, x12, #1
+ 	b.ne	La5_fp_enabled_row
+ 	dsb	sy
++La5_skip_fp_fb:
+ #endif
+ 
+ 	// Clear thread pointer
+@@ -971,6 +975,7 @@ La5_fp_enabled_pixel:
+ 	APPLY_TUNABLES x12, x13, x14
+ 
+ #if defined(A5XELTE)
++	cbnz	x21, La5_skip_tunables_fb
+ 	/* tunables_done: write directly to the DECON scanout alias. */
+ 	MOV64	x10, (A5XELTE_FB_PA+184*A5XELTE_FB_STRIDE+960)
+ 	MOV64	x11, 0xffff00ff
+@@ -987,6 +992,7 @@ La5_tunables_done_pixel:
+ 	subs	x12, x12, #1
+ 	b.ne	La5_tunables_done_row
+ 	dsb	sy
++La5_skip_tunables_fb:
+ #endif
+ 
+ 
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index 4105d5b..4a90c71 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -297,6 +297,31 @@ herolte_gic_route_spi(uint32_t intid, unsigned int logical)
+ 	__builtin_arm_dsb(DSB_SY);
+ 	return (a5_gic_read32(a5_gicd_base, 0x100 + word) & (1U << bit)) != 0;
+ }
++
++/*
++ * (0395) Lightweight per-CPU GICv2 restore on PSCI CPU_SUSPEND C2 resume.
++ * Touches only banked per-CPU GICD (PPI/SGI) and GICC registers.
++ */
++void a5xelte_gic_cpu_restore(void);
++void
++a5xelte_gic_cpu_restore(void)
++{
++	if (!a5_gicd_base || !a5_gicc_base) {
++		return;
++	}
++	a5_gic_write32(a5_gicd_base, 0x080,
++	    a5_gic_read32(a5_gicd_base, 0x080) | (1U << 27) | (1U << 1));
++	for (unsigned int i = 0; i < 32; i += 4) {
++		a5_gic_write32(a5_gicd_base, 0x400 + i, 0xa0a0a0a0U);
++	}
++	a5_gic_write32(a5_gicd_base, 0x100, (1U << 27) | (1U << 1));
++	a5_gic_write32(a5_gicc_base, 0x004, 0xff); /* GICC_PMR */
++	a5_gic_write32(a5_gicc_base, 0x008, 0);    /* GICC_BPR */
++	a5_gic_write32(a5_gicc_base, 0x000,
++	    a5_gic_read32(a5_gicc_base, 0x000) | 1U);
++	__builtin_arm_dsb(DSB_SY);
++	__builtin_arm_isb(ISB_SY);
++}
+ #endif
+ 
+ void
