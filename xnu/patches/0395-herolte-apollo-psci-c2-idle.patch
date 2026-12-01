@@ -163,7 +163,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 index 3de8bcc..37e4c37 100644
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -482,6 +482,322 @@ wfe_to_deadline_or_interrupt(uint32_t cid, uint64_t wfe_deadline, cpu_data_t *cd
+@@ -482,6 +482,323 @@ wfe_to_deadline_or_interrupt(uint32_t cid, uint64_t wfe_deadline, cpu_data_t *cd
  	return ipending || (nirqc != irqc);
  }
  
@@ -178,7 +178,7 @@ index 3de8bcc..37e4c37 100644
 +extern void a5xelte_gic_cpu_restore(void);
 +
 +uint32_t herolte_c2_mode = 1;           /* 0=off, 1=screen-off only, 2=always on cpu 0..3 */
-+uint32_t herolte_c2_mask = 0x0eu;       /* default cpu 1..3; sysctl kern.herolte_c2_mask=0xf adds cpu 0 */
++uint32_t herolte_c2_mask = 0x0fu;       /* default cpu 0..3; sysctl kern.herolte_c2_mask controls bitmask */
 +uint32_t herolte_c2_min_us = 750u;      /* stock DTB cpu-sleep-boot min-residency-us (0x2ee) */
 +
 +static volatile uint32_t hc2_ready;
@@ -263,7 +263,7 @@ index 3de8bcc..37e4c37 100644
 +herolte_c2_init(uint32_t entry_pa, uint32_t *valid_out, uint32_t *mct_out,
 +    uint32_t *mode_out, uint32_t *mask_out, uint32_t *min_us_out)
 +{
-+	uint32_t mode = 1, mask = 0x0eu, min_us = 750u;
++	uint32_t mode = 1, mask = 0x0fu, min_us = 750u;
 +	PE_parse_boot_argn("heroc2", &mode, sizeof(mode));
 +	PE_parse_boot_argn("heroc2_mask", &mask, sizeof(mask));
 +	PE_parse_boot_argn("heroc2_min_us", &min_us, sizeof(min_us));
@@ -286,7 +286,8 @@ index 3de8bcc..37e4c37 100644
 +	for (unsigned i = 0; i < 4u; i++) {
 +		vm_offset_t pa = (vm_offset_t)CpuDataEntries[i].cpu_data_paddr;
 +		cpu_data_t *va = CpuDataEntries[i].cpu_data_vaddr;
-+		if (pa != 0 && va != NULL && phystokv(pa) == (vm_offset_t)va &&
++		if (pa != 0 && va != NULL && ml_vtophys((vm_offset_t)va) == pa &&
++		    ((cpu_data_t *)phystokv(pa))->cpu_phys_id == (0x100u + i) &&
 +		    va->cpu_phys_id == (0x100u + i) && va->cpu_reset_handler == rpa) {
 +			valid |= (1u << i);
 +			CleanPoC_DcacheRegion_Force((vm_offset_t)va, sizeof(cpu_data_t));
@@ -486,7 +487,7 @@ index 3de8bcc..37e4c37 100644
  /*
   *	Routine:	cpu_idle
   *	Function:
-@@ -589,12 +905,19 @@ cpu_idle(void)
+@@ -589,12 +906,19 @@ cpu_idle(void)
  		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
  		typhoon_prepare_for_wfi();
  #endif
