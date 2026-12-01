@@ -1,49 +1,67 @@
 diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
-index 2c0c653..74316c9 100644
+index 2c0c653..3c9406d 100644
 --- a/bsd/dev/herolte_gpu.c
 +++ b/bsd/dev/herolte_gpu.c
-@@ -3607,6 +3607,117 @@ static struct {
+@@ -3607,6 +3607,181 @@ static struct {
  	uint8_t boot_volt, low_volt;
  } ha_ap;
  
 +/*
-+ * (0394) Screen-off BUS/INT interconnect DVFS (CMU_TOP 0x10570000 4-bit dividers, busy bit 25,
-+ * plus S2MPS16 BUCK4 vdd_int at reg 0x21). Leaves BUS0_PLL untouched (BT UART1 baud) and leaves
++ * (0394) Screen-off BUS/INT interconnect DVFS using Samsung's exact ECT dvfs_int lv[14] (200 MHz)
++ * CMU_TOP (0x10570000) MUX + DIV table plus S2MPS16 BUCK4 (vdd_int, reg 0x21).
++ * Leaves BUS0_PLL untouched (BT UART1 baud), leaves ACLK_IMEM_100 (0x3f0) fixed at 4, and leaves
 + * PERIS/PERIC0/PERIC1 APB clocks at 66 MHz (fuel gauge / HSI2C / MCT timing), and does not touch
 + * ACLK_CCORE_800 (0x3a0, owned by MIF PSCDC).
++ * Boot-arg / sysctl kern.herolte_bus_dvfs: 0 = off, 1 = clocks only, 2 = clocks + BUCK4 vdd_int.
 + */
 +static const struct {
 +	const char *name;
-+	uint16_t off;
-+	uint8_t scale; /* divisor multiplier on screen-off */
-+} hb_int_divs[] = {
-+	{ "BUS0_528",  0x3b8u, 3 },
-+	{ "BUS0_200",  0x3bcu, 2 },
-+	{ "PBUS0_132", 0x3c0u, 2 },
-+	{ "BUS1_528",  0x3c4u, 3 },
-+	{ "PBUS1_132", 0x3c8u, 2 },
-+	{ "IMEM_266",  0x3e8u, 2 },
-+	{ "IMEM_200",  0x3ecu, 2 },
-+	{ "IMEM_100",  0x3f0u, 2 },
-+	{ "FSYS0_200", 0x3f4u, 2 },
-+	{ "FSYS1_200", 0x3f8u, 2 },
++	uint16_t moff;     /* CMU_TOP mux reg (0 = do not switch mux) */
++	uint8_t mwd;       /* mux bit width at bit 12 */
++	uint8_t low_mux;   /* ECT dvfs_int lv[14] mux src */
++	uint16_t doff;     /* CMU_TOP div reg (busy = bit 25) */
++	uint8_t dmask;     /* 0xf (4-bit) or 0xff (8-bit) */
++	uint8_t low_div;   /* ECT dvfs_int lv[14] div ratio */
++} hb_int_clks[] = {
++	{ "BUS0_528",   0x258u, 2, 1, 0x3b8u, 0x0fu,  1 },
++	{ "BUS1_528",   0x264u, 2, 1, 0x3c4u, 0x0fu,  1 },
++	{ "BUS0_200",   0x25cu, 2, 1, 0x3bcu, 0x0fu,  3 },
++	{ "PBUS0_132",  0x260u, 2, 0, 0x3c0u, 0x0fu,  7 },
++	{ "PBUS1_132",  0x268u, 2, 0, 0x3c8u, 0x0fu,  7 },
++	{ "IMEM_266",   0x288u, 2, 1, 0x3e8u, 0x0fu,  3 },
++	{ "IMEM_200",   0x28cu, 2, 0, 0x3ecu, 0x0fu,  7 },
++	{ "FSYS0_200",  0x294u, 2, 0, 0x3f4u, 0x0fu,  3 },
++	{ "FSYS1_200",  0x298u, 2, 0, 0x3f8u, 0x0fu,  3 },
++	{ "CAM1_ARM",   0x000u, 0, 0, 0x434u, 0x0fu, 15 },
++	{ "CAM1_VRA",   0x000u, 0, 0, 0x438u, 0x0fu, 15 },
++	{ "CAM1_B",     0x000u, 0, 0, 0x43cu, 0x0fu, 15 },
++	{ "CAM1_BUS",   0x000u, 0, 0, 0x440u, 0x0fu, 15 },
++	{ "CAM1_PERI",  0x000u, 0, 0, 0x444u, 0x0fu, 15 },
++	{ "CAM1_CSIS2", 0x000u, 0, 0, 0x448u, 0xffu, 15 },
++	{ "CAM1_CSIS3", 0x000u, 0, 0, 0x44cu, 0x0fu, 15 },
++	{ "CAM1_SCL",   0x000u, 0, 0, 0x450u, 0x0fu, 15 },
 +};
-+#define HB_NINT_DIVS (sizeof(hb_int_divs) / sizeof(hb_int_divs[0]))
++#define HB_NINT_CLKS (sizeof(hb_int_clks) / sizeof(hb_int_clks[0]))
++
++static uint32_t hb_bus_mode = 2;
++SYSCTL_UINT(_kern, OID_AUTO, herolte_bus_dvfs, CTLFLAG_RW | CTLFLAG_LOCKED, &hb_bus_mode, 0,
++    "Screen-off INT/BUS DVFS: 0=off, 1=clocks only, 2=clocks+vdd_int");
 +
 +static struct {
-+	bool saved, low, broken, volt_en;
++	bool saved, low, broken, volt_down;
 +	vm_offset_t top;
-+	uint32_t boot_div[HB_NINT_DIVS];
-+	uint32_t low_div[HB_NINT_DIVS];
++	uint8_t boot_mux[HB_NINT_CLKS];
++	uint8_t boot_div[HB_NINT_CLKS];
 +	uint8_t boot_volt, low_volt;
++	bool volt_ok;
 +} hb_bus;
 +
 +static bool
-+hb_div_write(vm_offset_t top, uint32_t off, uint32_t ratio)
++hb_div_write(vm_offset_t top, uint32_t off, uint32_t mask, uint32_t ratio)
 +{
 +	uint32_t v = hg_rd(top, off);
-+	hg_wr(top, off, (v & ~0xfu) | (ratio & 0xfu));
-+	for (unsigned t = 0; t < 500; t++) {
++	hg_wr(top, off, (v & ~mask) | (ratio & mask));
++	for (unsigned t = 0; t < 1000; t++) {
 +		if (!(hg_rd(top, off) & (1u << 25))) {
 +			return true;
 +		}
@@ -52,26 +70,74 @@ index 2c0c653..74316c9 100644
 +	return false;
 +}
 +
++static bool
++hb_mux_write(vm_offset_t top, uint32_t moff, uint32_t mwd, uint32_t src)
++{
++	uint32_t mask = (1u << mwd) - 1u;
++	uint32_t v = hg_rd(top, moff);
++	hg_wr(top, moff, (v & ~(mask << 12)) | ((src & mask) << 12));
++	uint32_t smask = (1u << (1u << mwd)) - 1u;
++	uint32_t want = 1u << src;
++	for (unsigned t = 0; t < 1000; t++) {
++		if (((hg_rd(top, moff + 0x300u) >> 12) & smask) == want) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static void
++hb_bus_restore_clks(void)
++{
++	for (unsigned i = 0; i < HB_NINT_CLKS; i++) {
++		if (hb_int_clks[i].moff && hb_int_clks[i].low_mux != hb_bus.boot_mux[i]) {
++			(void)hb_mux_write(hb_bus.top, hb_int_clks[i].moff, hb_int_clks[i].mwd, hb_bus.boot_mux[i]);
++		}
++	}
++	for (unsigned i = 0; i < HB_NINT_CLKS; i++) {
++		(void)hb_div_write(hb_bus.top, hb_int_clks[i].doff, hb_int_clks[i].dmask, hb_bus.boot_div[i]);
++	}
++}
++
 +static void
 +hb_bus_go(bool want_low)
 +{
 +	extern bool herolte_apm_int_voltage(uint8_t value);
-+	if (!hb_bus.saved || hb_bus.broken || hb_bus.low == want_low) {
++	uint32_t mode = __atomic_load_n(&hb_bus_mode, __ATOMIC_ACQUIRE);
++	if (!hb_bus.saved || hb_bus.broken) {
++		return;
++	}
++	if (want_low && mode == 0) {
++		want_low = false;
++	}
++	if (hb_bus.low == want_low) {
 +		return;
 +	}
 +	if (want_low) {
-+		for (unsigned i = 0; i < HB_NINT_DIVS; i++) {
-+			if (!hb_div_write(hb_bus.top, hb_int_divs[i].off, hb_bus.low_div[i])) {
++		/* Slow down dividers FIRST (all low_div >= boot_div), preventing transient overclock on mux switch. */
++		for (unsigned i = 0; i < HB_NINT_CLKS; i++) {
++			if (!hb_div_write(hb_bus.top, hb_int_clks[i].doff, hb_int_clks[i].dmask, hb_int_clks[i].low_div)) {
 +				printf("HEROLTE BUS: div %s (%#x) busy timeout -> restoring\n",
-+				    hb_int_divs[i].name, hb_int_divs[i].off);
-+				for (unsigned j = 0; j <= i; j++) {
-+					(void)hb_div_write(hb_bus.top, hb_int_divs[j].off, hb_bus.boot_div[j]);
-+				}
++				    hb_int_clks[i].name, hb_int_clks[i].doff);
++				hb_bus_restore_clks();
 +				hb_bus.broken = true;
 +				return;
 +			}
 +		}
-+		if (hb_bus.volt_en) {
++		for (unsigned i = 0; i < HB_NINT_CLKS; i++) {
++			if (hb_int_clks[i].moff && hb_int_clks[i].low_mux != hb_bus.boot_mux[i]) {
++				if (!hb_mux_write(hb_bus.top, hb_int_clks[i].moff, hb_int_clks[i].mwd, hb_int_clks[i].low_mux)) {
++					printf("HEROLTE BUS: mux %s (%#x) switch timeout -> restoring\n",
++					    hb_int_clks[i].name, hb_int_clks[i].moff);
++					hb_bus_restore_clks();
++					hb_bus.broken = true;
++					return;
++				}
++			}
++		}
++		hb_bus.volt_down = false;
++		if (mode >= 2 && hb_bus.volt_ok) {
 +			uint8_t set = 0;
 +			bool ok = herolte_apm_int_voltage(hb_bus.low_volt);
 +			delay(200);
@@ -79,22 +145,21 @@ index 2c0c653..74316c9 100644
 +				printf("HEROLTE BUS: vdd_int %#x -> %#x failed (now %#x), restoring clocks\n",
 +				    hb_bus.boot_volt, hb_bus.low_volt, set);
 +				(void)herolte_apm_int_voltage(hb_bus.boot_volt);
-+				for (unsigned i = 0; i < HB_NINT_DIVS; i++) {
-+					(void)hb_div_write(hb_bus.top, hb_int_divs[i].off, hb_bus.boot_div[i]);
-+				}
++				hb_bus_restore_clks();
 +				hb_bus.broken = true;
 +				return;
 +			}
++			hb_bus.volt_down = true;
 +		}
 +		hb_bus.low = true;
 +		static uint32_t bus_down_logs;
 +		if (bus_down_logs < 8) {
 +			bus_down_logs++;
-+			printf("HEROLTE BUS: screen-off downclock active (vdd_int %#x -> %#x)\n",
-+			    hb_bus.boot_volt, hb_bus.volt_en ? hb_bus.low_volt : hb_bus.boot_volt);
++			printf("HEROLTE BUS: screen-off dvfs_int lv14 active (vdd_int %#x -> %#x)\n",
++			    hb_bus.boot_volt, hb_bus.volt_down ? hb_bus.low_volt : hb_bus.boot_volt);
 +		}
 +	} else {
-+		if (hb_bus.volt_en) {
++		if (hb_bus.volt_down) {
 +			uint8_t set = 0;
 +			bool ok = herolte_apm_int_voltage(hb_bus.boot_volt);
 +			delay(200);
@@ -104,10 +169,9 @@ index 2c0c653..74316c9 100644
 +				hb_bus.broken = true;
 +				return;
 +			}
++			hb_bus.volt_down = false;
 +		}
-+		for (unsigned i = 0; i < HB_NINT_DIVS; i++) {
-+			(void)hb_div_write(hb_bus.top, hb_int_divs[i].off, hb_bus.boot_div[i]);
-+		}
++		hb_bus_restore_clks();
 +		hb_bus.low = false;
 +		static uint32_t bus_up_logs;
 +		if (bus_up_logs < 8) {
@@ -120,7 +184,7 @@ index 2c0c653..74316c9 100644
  static void
  ha_apollo_go(bool want_low)
  {
-@@ -3693,7 +3804,7 @@ hg_cpu_up(void)
+@@ -3693,7 +3868,7 @@ hg_cpu_up(void)
  	 * +0x600/+0x608, dividers +0x400..+0x420; vdd_apollo is S2MPS16 BUCK3 (0x1e control, 0x1f output).
  	 */
  	{
@@ -129,7 +193,7 @@ index 2c0c653..74316c9 100644
  		if (apollo) {
  			uint32_t ac = hg_rd(apollo, 0x100);
  			uint32_t am = (ac >> 16) & 0x3ff, ap = (ac >> 8) & 0x3f, as = ac & 7;
-@@ -3705,6 +3816,13 @@ hg_cpu_up(void)
+@@ -3705,6 +3880,13 @@ hg_cpu_up(void)
  				printf("NOTEFE CPU: apollo div %#x = %#x\n", off, hg_rd(apollo, off));
  			}
  			printf("NOTEFE CPU: vdd_apollo BUCK3 ctrl %#x out %#x (%s; mV = 300 + 6.25 * out)\n", b3c, b3o, vr ? "read" : "not read");
@@ -143,12 +207,12 @@ index 2c0c653..74316c9 100644
  			uint32_t advfs = 1, alow_mv = 650;
  			PE_parse_boot_argn("heroapollo_dvfs", &advfs, sizeof(advfs));
  			PE_parse_boot_argn("heroapollo_mv", &alow_mv, sizeof(alow_mv));
-@@ -3721,6 +3839,64 @@ hg_cpu_up(void)
+@@ -3721,6 +3903,64 @@ hg_cpu_up(void)
  			}
  		}
  	}
 +	/*
-+	 * (0394) BUS/INT screen-off DVFS setup + read-only PMIC/PMU/MCT/CMU_TOP probe for C2 & MIF bring-up.
++	 * (0394) BUS/INT screen-off DVFS setup (ECT dvfs_int lv[14]) + read-only PMIC/PMU/MCT/CMU_TOP probe.
 +	 */
 +	{
 +		uint8_t b1c = 0, b1o = 0, b4c = 0, b4o = 0, b5c = 0, b5o = 0;
@@ -160,37 +224,37 @@ index 2c0c653..74316c9 100644
 +		printf("HEROLTE BUS: CMU_TOP CCORE div 3a0=%#x 3a4=%#x 3a8=%#x 3ac=%#x 3b0=%#x 3b4=%#x\n",
 +		    hg_rd(top, 0x3a0), hg_rd(top, 0x3a4), hg_rd(top, 0x3a8),
 +		    hg_rd(top, 0x3ac), hg_rd(top, 0x3b0), hg_rd(top, 0x3b4));
++		printf("HEROLTE BUS: CMU_TOP INT mux bus0=%#x/%#x/%#x bus1=%#x/%#x imem=%#x/%#x/%#x fsys=%#x/%#x\n",
++		    hg_rd(top, 0x258), hg_rd(top, 0x25c), hg_rd(top, 0x260), hg_rd(top, 0x264), hg_rd(top, 0x268),
++		    hg_rd(top, 0x288), hg_rd(top, 0x28c), hg_rd(top, 0x290), hg_rd(top, 0x294), hg_rd(top, 0x298));
 +		printf("HEROLTE BUS: CMU_TOP INT div bus0=%#x/%#x/%#x bus1=%#x/%#x imem=%#x/%#x/%#x fsys=%#x/%#x peri=%#x/%#x/%#x\n",
 +		    hg_rd(top, 0x3b8), hg_rd(top, 0x3bc), hg_rd(top, 0x3c0), hg_rd(top, 0x3c4), hg_rd(top, 0x3c8),
 +		    hg_rd(top, 0x3e8), hg_rd(top, 0x3ec), hg_rd(top, 0x3f0), hg_rd(top, 0x3f4), hg_rd(top, 0x3f8),
 +		    hg_rd(top, 0x3fc), hg_rd(top, 0x400), hg_rd(top, 0x404));
-+		uint32_t bdvfs = 1, int_mv = 700;
++		uint32_t bdvfs = 2, int_mv = 712; /* 712.5 mV = 0x42 (ECT ASV0 floor for dvfs_int lv[14] 200 MHz) */
 +		PE_parse_boot_argn("herobus_dvfs", &bdvfs, sizeof(bdvfs));
 +		PE_parse_boot_argn("heroint_mv", &int_mv, sizeof(int_mv));
-+		if (bdvfs) {
-+			hb_bus.top = top;
-+			for (unsigned i = 0; i < HB_NINT_DIVS; i++) {
-+				uint32_t cur = hg_rd(top, hb_int_divs[i].off) & 0xfu;
-+				uint32_t target = (cur + 1u) * hb_int_divs[i].scale;
-+				if (target > 16u) {
-+					target = 16u;
-+				}
-+				hb_bus.boot_div[i] = cur;
-+				hb_bus.low_div[i] = target - 1u;
++		hb_bus_mode = bdvfs;
++		hb_bus.top = top;
++		for (unsigned i = 0; i < HB_NINT_CLKS; i++) {
++			if (hb_int_clks[i].moff) {
++				uint32_t mm = (1u << hb_int_clks[i].mwd) - 1u;
++				hb_bus.boot_mux[i] = (uint8_t)((hg_rd(top, hb_int_clks[i].moff) >> 12) & mm);
 +			}
-+			hb_bus.boot_volt = b4o;
-+			if (r4 && int_mv >= 650 && int_mv <= 850) {
-+				uint8_t lv = (uint8_t)((int_mv - 300u) * 4u / 25u);
-+				if (b4o > lv && lv >= 0x38u) {
-+					hb_bus.low_volt = lv;
-+					hb_bus.volt_en = true;
-+				}
-+			}
-+			hb_bus.saved = true;
-+			printf("HEROLTE BUS: screen-off INT/BUS DVFS ready (10 dividers, vdd_int %#x -> %#x%s)\n",
-+			    hb_bus.boot_volt, hb_bus.volt_en ? hb_bus.low_volt : hb_bus.boot_volt,
-+			    hb_bus.volt_en ? "" : " clk-only");
++			hb_bus.boot_div[i] = (uint8_t)(hg_rd(top, hb_int_clks[i].doff) & hb_int_clks[i].dmask);
 +		}
++		hb_bus.boot_volt = b4o;
++		if (r4 && int_mv >= 650 && int_mv <= 850) {
++			uint8_t lv = (uint8_t)(((int_mv - 300u) * 4u + 24u) / 25u); /* round up to next 6.25 mV step */
++			if (b4o > lv && lv >= 0x38u) {
++				hb_bus.low_volt = lv;
++				hb_bus.volt_ok = true;
++			}
++		}
++		hb_bus.saved = true;
++		printf("HEROLTE BUS: screen-off dvfs_int lv14 ready (mode=%u, 17 clks, vdd_int %#x -> %#x%s)\n",
++		    hb_bus_mode, hb_bus.boot_volt, hb_bus.volt_ok ? hb_bus.low_volt : hb_bus.boot_volt,
++		    hb_bus.volt_ok ? "" : " clk-only");
 +		vm_offset_t pmu_c = ml_io_map(0x105c0000u, 0x4000);
 +		if (pmu_c) {
 +			for (unsigned cpu = 0; cpu < 4; cpu++) {
@@ -208,7 +272,7 @@ index 2c0c653..74316c9 100644
  	/* the bootloader's numbers, for hc_go_low() */
  	hc.top = top;
  	hc.mngs = mngs;
-@@ -3997,6 +4173,9 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -3997,6 +4237,9 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
  			idle_low = false;
  			gov_quiet_ms = 0;
  		}
@@ -218,7 +282,7 @@ index 2c0c653..74316c9 100644
  		if (mngs_off_mask != 0 && (!screen_off || wake_boost)) {
  			extern kern_return_t processor_start(struct processor *);
  			extern void processor_wait_for_start(struct processor *);
-@@ -4085,6 +4264,9 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -4085,6 +4328,9 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
  				lck_mtx_unlock(hg_mtx);
  			}
  		}
@@ -228,7 +292,7 @@ index 2c0c653..74316c9 100644
  		poll_ms = (screen_off && !wake_boost && (hc.broken || rate == 4) &&
  		    (!g3d_dvfs || ((!hg_g3d_dvfs_ok || hg_g3d_is_low) && (!hg_pdidle_on || hg_g3d_pd_off || hg_up_state != 1)))) ? 1000u : 200u;
  		uint64_t since = 0;
-@@ -4092,9 +4274,9 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -4092,9 +4338,9 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
  		if (last_log == 0 || since > 60ull * NSEC_PER_SEC) {
  			last_log = now;
  			int b = herolte_fg_temp_dc;
@@ -240,7 +304,7 @@ index 2c0c653..74316c9 100644
  			if (gov) {
  				printf("HEROLTE POWER: governor: low %u ms of the last minute; big cluster busy min %u mean %u max %u%%, %u ticks a "
  				    "sample\n", gov_low_ms, gov_n ? gov_min : 0, gov_n ? gov_sum / gov_n : 0, gov_max, gov_n ? gov_ticks / gov_n : 0);
-@@ -5297,6 +5479,7 @@ hg_bus_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -5297,6 +5543,7 @@ hg_bus_thread(__unused void *arg, __unused wait_result_t wr)
  				{ "pd-mfc",  0x180u },
  				{ "pd-isp1", 0x160u },
  				{ "pd-isp0", 0x140u },
@@ -248,7 +312,7 @@ index 2c0c653..74316c9 100644
  			};
  			for (unsigned i = 0; i < sizeof(unused) / sizeof(unused[0]); i++) {
  				uint32_t st = hg_rd(pmu, unused[i].off + 4u);
-@@ -6022,6 +6205,63 @@ hg_wifi_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -6022,6 +6269,83 @@ hg_wifi_thread(__unused void *arg, __unused wait_result_t wr)
  	herolte_wifi_firmware(cfg);
  }
  
@@ -309,10 +373,30 @@ index 2c0c653..74316c9 100644
 +SYSCTL_PROC(_kern, OID_AUTO, herolte_ect, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
 +    NULL, 0, herolte_ect_sysctl, "", "Exynos 8890 ECT table snapshot from 0xa0000000");
 +
++static int
++herolte_log_head_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	extern void a5xelte_log_snapshot(const char **ring, uint32_t *size, uint64_t *total);
++	const char *ring = NULL;
++	uint32_t rsz = 0;
++	uint64_t total = 0;
++	a5xelte_log_snapshot(&ring, &rsz, &total);
++	if (!ring || rsz == 0 || total == 0) {
++		return ENOENT;
++	}
++	size_t n = (size_t)(total < 65536u ? total : 65536u);
++	if (n > rsz) {
++		n = rsz;
++	}
++	return SYSCTL_OUT(req, ring, n);
++}
++SYSCTL_PROC(_kern, OID_AUTO, herolte_log_head, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, herolte_log_head_sysctl, "", "First 64 KiB of kernel boot log ring");
++
  void
  herolte_gpu_probe(void)
  {
-@@ -6029,6 +6269,7 @@ herolte_gpu_probe(void)
+@@ -6029,6 +6353,7 @@ herolte_gpu_probe(void)
  	thread_t thread;
  	uint32_t twrp = 0;
  
