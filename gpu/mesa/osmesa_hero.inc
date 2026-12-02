@@ -10,6 +10,7 @@
  */
 #include "main/context.h"
 #include "main/fbobject.h"
+#include "main/glthread.h"
 #include "main/teximage.h"
 #include "main/texobj.h"
 #include "state_tracker/st_cb_eglimage.h"
@@ -20,6 +21,7 @@
 extern int hero_hw_active(void);
 extern struct pipe_resource *hero_hw_surface_resource(uint32_t surface_id, int opaque, unsigned *w, unsigned *h);
 extern void hero_hw_surface_sync(uint32_t surface_id);
+extern void hero_hw_surface_clean(uint32_t surface_id);
 extern void hero_hw_surface_forget(uint32_t surface_id);
 
 GLAPI int GLAPIENTRY OSMesaSweetActive(void);
@@ -77,6 +79,7 @@ OSMesaSweetBlit(GLuint name, int is_texture, uint32_t surface_id, int flip, int 
    struct pipe_context *pipe = st->pipe;
    double t0 = os_time_get_nano() / 1e6;
 
+   _mesa_glthread_finish(ctx);
    FLUSH_VERTICES(ctx, 0, 0);
    if (is_texture) {
       struct gl_texture_object *t = _mesa_lookup_texture(ctx, name);
@@ -139,6 +142,7 @@ OSMesaSweetAttachDirect(GLuint name, uint32_t surface_id)
       return 0;
    struct st_context *st = osmesa->st;
    struct gl_context *ctx = st->ctx;
+   _mesa_glthread_finish(ctx);
    struct gl_texture_object *t = _mesa_lookup_texture(ctx, name);
    if (!t || t->Target != GL_TEXTURE_2D)
       return 0;
@@ -164,6 +168,7 @@ OSMesaSweetDirectSync(uint32_t surface_id)
 
    if (!osmesa || !OSMesaSweetActive())
       return;
+   _mesa_glthread_finish(osmesa->st->ctx);
    FLUSH_VERTICES(osmesa->st->ctx, 0, 0);
    st_finish(osmesa->st);
    hero_hw_surface_sync(surface_id);
@@ -183,6 +188,7 @@ OSMesaSweetZeroTexture(void)
       return;
    struct st_context *st = osmesa->st;
    struct gl_context *ctx = st->ctx;
+   _mesa_glthread_finish(ctx);
    struct gl_texture_object *t = ctx->Texture.Unit[ctx->Texture.CurrentUnit].CurrentTex[TEXTURE_2D_INDEX];
    if (!t || t->Target != GL_TEXTURE_2D || t->surface_based)
       return;
@@ -212,6 +218,7 @@ OSMesaSweetWrapTexture(GLuint name, uint32_t surface_id, int kind, unsigned w, u
       return 0;
    struct st_context *st = osmesa->st;
    struct gl_context *ctx = st->ctx;
+   _mesa_glthread_finish(ctx);
    struct gl_texture_object *t = _mesa_lookup_texture(ctx, name);
    if (!t || t->Target != GL_TEXTURE_2D)
       return 0;
@@ -221,7 +228,7 @@ OSMesaSweetWrapTexture(GLuint name, uint32_t surface_id, int kind, unsigned w, u
    struct gl_texture_image *img = _mesa_get_tex_image(ctx, t, GL_TEXTURE_2D, 0);
    if (!img)
       return 0;
-   hero_hw_surface_sync(surface_id);    /* the producer's CPU cache lines reach memory first */
+   hero_hw_surface_clean(surface_id);   /* clean producer's CPU cache lines WITHOUT draining Mali */
    struct st_egl_image stimg;
    memset(&stimg, 0, sizeof(stimg));
    stimg.texture = res;
@@ -236,7 +243,7 @@ GLAPI void GLAPIENTRY
 OSMesaSweetWrapSync(uint32_t surface_id)
 {
    if (OSMesaSweetActive())
-      hero_hw_surface_sync(surface_id);
+      hero_hw_surface_clean(surface_id);
 }
 
 GLAPI int GLAPIENTRY

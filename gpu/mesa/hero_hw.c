@@ -25,6 +25,7 @@ struct pipe_screen *hero_hw_create_screen(void);
 int hero_hw_active(void);
 struct pipe_resource *hero_hw_surface_resource(uint32_t surface_id, int opaque, unsigned *w, unsigned *h);
 void hero_hw_surface_sync(uint32_t surface_id);
+void hero_hw_surface_clean(uint32_t surface_id);
 void hero_hw_surface_forget(uint32_t surface_id);
 
 /* gpu/mesa/herodrm.c */
@@ -34,6 +35,7 @@ struct herodrm_surface {
 };
 int herodrm_surface_import(uint32_t surface_id, struct herodrm_surface *info);
 int herodrm_bo_sync(uint32_t handle);
+int herodrm_surface_clean(uint32_t surface_id);
 
 static struct pipe_screen *hero_screen;
 
@@ -69,6 +71,11 @@ hero_hw_create_screen(void)
    close(fd);
    if (!screen)
       fprintf(stderr, "hero_hw: Panfrost screen creation failed, using softpipe\n");
+   else {
+      const char *gt = getenv("HERO_GLTHREAD");
+      if (gt && gt[0] == '1')
+         screen->caps.map_unsynchronized_thread_safe = true;
+   }
    hero_screen = screen;
    return screen;
 }
@@ -136,6 +143,7 @@ hero_hw_surface_resource(uint32_t surface_id, int opaque, unsigned *w, unsigned 
    int fd = herodrm_surface_import(surface_id, &sb);
    if (fd < 0 || sb.planes > 1 || (sb.bytes_per_row & 63) ||
        !(sb.pixel_format == 0x42475241 /* BGRA */ ||
+         (opaque == 2 && sb.pixel_format == 0x52474241 /* RGBA */) ||
          (sb.pixel_format == 0 && sb.bytes_per_row >= sb.width * 4 && sb.bytes_per_row < sb.width * 8))) {
       if (dbg)
          fprintf(stderr, "hero_hw: surface %u not usable by the GPU (import %d, planes %u fmt %08x, %ux%u bpr %u)\n",
@@ -202,6 +210,12 @@ hero_hw_surface_sync(uint32_t surface_id)
          break;
       }
    pthread_mutex_unlock(&surf_lock);
+}
+
+void
+hero_hw_surface_clean(uint32_t surface_id)
+{
+   herodrm_surface_clean(surface_id);
 }
 
 void

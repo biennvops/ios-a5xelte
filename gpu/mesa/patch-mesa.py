@@ -105,6 +105,15 @@ edit('src/gallium/frontends/osmesa/osmesa.c',
      "   if (profile == 0x36) /* GLES context: major 1 = ES1, else ES2/ES3 */\n"
      "      attribs.profile = (version_major == 1) ? API_OPENGLES : API_OPENGLES2;\n")
 
+edit('src/gallium/frontends/osmesa/osmesa.c',
+     '#include "state_tracker/st_context.h"\n',
+     '#include "state_tracker/st_context.h"\n#include "main/glthread.h"\n')
+edit('src/gallium/frontends/osmesa/osmesa.c',
+     "   osmesa->st->frontend_context = osmesa;\n",
+     "   osmesa->st->frontend_context = osmesa;\n"
+     "   { const char *gt = getenv(\"HERO_GLTHREAD\");\n"
+     "     if (gt && gt[0] == '1') _mesa_glthread_init(osmesa->st->ctx); }\n")
+
 # The OSMesaSweet* entry points the EAGL shim uses (GPU blit into IOSurfaces).
 osmesa_c = mesa / 'src/gallium/frontends/osmesa/osmesa.c'
 osmesa_c.write_text(osmesa_c.read_text() + '\n' + (here / 'osmesa_hero.inc').read_text())

@@ -51,9 +51,16 @@ kern_return_t IOConnectCallMethod(io_connect_t connection, uint32_t selector,
 
 #define EXPORT __attribute__((visibility("default")))
 
-enum { SEL_PARAM, SEL_CREATE, SEL_FREE, SEL_MAP, SEL_SUBMIT, SEL_LOG, SEL_SURFACE_BO, SEL_SYNC_BO, SEL_SUBMIT_BATCH, SEL_ENQUEUE, SEL_WAIT_SEQ, SEL_ENQUEUE_BATCH };
+enum { SEL_PARAM, SEL_CREATE, SEL_FREE, SEL_MAP, SEL_SUBMIT, SEL_LOG, SEL_SURFACE_BO, SEL_SYNC_BO, SEL_SUBMIT_BATCH, SEL_ENQUEUE, SEL_WAIT_SEQ, SEL_ENQUEUE_BATCH, SEL_STATUS_PAGE, SEL_FREE_BATCH, SEL_COUNT };
 
 #define MAX_BOS 4096
+
+struct herogpu_status_page {
+   volatile uint64_t done_seq;
+   volatile uint64_t gpu_us;
+   volatile uint32_t caps;      /* bit 0: create returns cpu_va, bit 1: free_batch, bit 2: js_external_flag */
+   uint32_t reserved;
+};
 
 struct hbo {
    uint32_t khandle;
@@ -62,14 +69,20 @@ struct hbo {
    bool in_use;
    bool evictable;
    bool purged;
+   bool is_prime;
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static io_connect_t conn;
+static const struct herogpu_status_page *kstatus;
+static uint32_t kcaps;
 static struct hbo bos[MAX_BOS + 1];     /* indexed by userspace handle (khandle = kernel handle, 0 if purged) */
 static uint64_t evictable_bytes;
 #define MAX_PRIME 256
 static struct { int fd; uint32_t handle; uint32_t surface_id; } primes[MAX_PRIME];  /* imported surfaces' stand-in descriptors */
+#define MAX_SYNC_FILES 64
+static struct { int fd; uint64_t seq; } sync_files[MAX_SYNC_FILES];
+static unsigned sync_file_next;
 static int debug = -1;
 static uint64_t submits, faults;
 
@@ -78,10 +91,10 @@ static uint64_t submits, faults;
  * kernel zeroes, cleans and maps every new buffer). */
 static struct {
    uint64_t start_ns, submits, gpu_us, submit_ns, creates, create_bytes, create_ns, frees;
-   uint64_t sel_calls[12], sel_ns[12];  /* (2026-11-14) every kernel call, by selector: where mach_msg2_trap's time goes */
+   uint64_t sel_calls[SEL_COUNT], sel_ns[SEL_COUNT];  /* (2026-11-14) every kernel call, by selector: where mach_msg2_trap's time goes */
    uint64_t w_calls[4], w_ns[4];        /* 0: bo_blk, 1: bo_poll, 2: syncobj, 3: bosync */
 } st;
-static const char *const sel_names[12] = { "param", "create", "free", "map", "submit", "log", "surfacebo", "syncbo", "batch", "enq", "wait", "enqb" };
+static const char *const sel_names[SEL_COUNT] = { "param", "create", "free", "map", "submit", "log", "surfacebo", "syncbo", "batch", "enq", "wait", "enqb", "status", "freeb" };
 
 EXPORT void herodrm_log(const char *fmt, ...);
 
@@ -109,14 +122,14 @@ stats_tick(uint64_t t)
                (unsigned long long)st.frees);
    char by[512];
    int used = 0;
-   for (int i = 0; i < 12 && used < (int)sizeof(by) - 48; i++) {
+   for (int i = 0; i < SEL_COUNT && used < (int)sizeof(by) - 48; i++) {
       if (st.sel_calls[i] && i != 5)
          used += snprintf(by + used, sizeof(by) - used, " %s %llu/%.1fms", sel_names[i],
                           (unsigned long long)st.sel_calls[i], st.sel_ns[i] / 1e6);
    }
    if (used)
       herodrm_log("kernel calls %.1f s:%s", wall / 1e9, by);
-   if (st.w_calls[0] || st.w_calls[2] || st.w_calls[3])
+   if (st.w_calls[0] || st.w_calls[1] || st.w_calls[2] || st.w_calls[3])
       herodrm_log("waits %.1f s: bo_blk %llu/%.1fms bo_poll %llu/%.1fms syncobj %llu/%.1fms bosync %llu/%.1fms",
                   wall / 1e9,
                   (unsigned long long)st.w_calls[0], st.w_ns[0] / 1e6,
@@ -133,7 +146,7 @@ call(uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t nou
    uint32_t n = nout;
    uint64_t t0 = now_ns();
    kern_return_t kr = IOConnectCallMethod(conn, sel, in, nin, NULL, 0, out, &n, NULL, NULL);
-   if (sel < 12) {
+   if (sel < SEL_COUNT) {
       st.sel_calls[sel]++;
       st.sel_ns[sel] += now_ns() - t0;
    }
@@ -190,7 +203,13 @@ connect_gpu(void)
       conn = 0;
       return -1;
    }
-   DBG("connected");
+   uint64_t out[2] = {0};
+   uint32_t nout = 2;
+   if (IOConnectCallMethod(conn, SEL_STATUS_PAGE, NULL, 0, NULL, 0, out, &nout, NULL, NULL) == 0 && out[0] != 0) {
+      kstatus = (const struct herogpu_status_page *)(uintptr_t)out[0];
+      kcaps = (uint32_t)out[1];
+   }
+   DBG("connected (status=%p caps=%#x)", (const void *)kstatus, kcaps);
    return 0;
 }
 
@@ -282,6 +301,47 @@ static void kfifo_flush_batch(void);
 static bool bo_busy(uint32_t handle);
 static void bo_wait(uint32_t handle);
 
+static inline uint64_t
+kfifo_done_now(void)
+{
+   if (kstatus) {
+      uint64_t d = __atomic_load_n(&kstatus->done_seq, __ATOMIC_ACQUIRE);
+      uint64_t u = __atomic_load_n(&kstatus->gpu_us, __ATOMIC_ACQUIRE);
+      if (u >= kfifo_gpu_us) {
+         st.gpu_us += u - kfifo_gpu_us;
+         kfifo_gpu_us = u;
+      }
+      return d;
+   }
+   return __atomic_load_n(&kfifo_done, __ATOMIC_ACQUIRE);
+}
+
+static void
+free_khandles(const uint32_t *kh, unsigned count)
+{
+   if (count == 0)
+      return;
+   if ((kcaps & 2u) && count > 1) {
+      for (unsigned off = 0; off < count; off += 64) {
+         unsigned n = count - off;
+         if (n > 64)
+            n = 64;
+         uint64_t t0 = now_ns();
+         IOConnectCallMethod(conn, SEL_FREE_BATCH, NULL, 0, kh + off, (size_t)n * sizeof(uint32_t),
+                             NULL, NULL, NULL, NULL);
+         st.sel_calls[SEL_FREE_BATCH]++;
+         st.sel_ns[SEL_FREE_BATCH] += now_ns() - t0;
+      }
+      st.frees += count;
+      return;
+   }
+   for (unsigned i = 0; i < count; i++) {
+      uint64_t in = kh[i];
+      call(SEL_FREE, &in, 1, NULL, 0);
+      st.frees++;
+   }
+}
+
 #define ENQ_BO_PENDING (~0ull)
 #define DEFER_FREE_MAX 256
 static struct { uint32_t khandle; uint64_t need_seq; } defer_free[DEFER_FREE_MAX];
@@ -290,24 +350,24 @@ static unsigned defer_free_n;
 static unsigned
 defer_free_reap(bool force_all)
 {
+   uint32_t batch[DEFER_FREE_MAX];
    unsigned freed = 0;
    if (defer_free_n == 0)
       return 0;
    if (force_all)
       queue_drain();
-   uint64_t done = __atomic_load_n(&kfifo_done, __ATOMIC_ACQUIRE);
+   uint64_t done = kfifo_done_now();
    unsigned w = 0;
    for (unsigned i = 0; i < defer_free_n; i++) {
       if (force_all || (defer_free[i].need_seq != ENQ_BO_PENDING && defer_free[i].need_seq <= done)) {
-         uint64_t in = defer_free[i].khandle;
-         call(SEL_FREE, &in, 1, NULL, 0);
-         st.frees++;
-         freed++;
+         batch[freed++] = defer_free[i].khandle;
       } else {
          defer_free[w++] = defer_free[i];
       }
    }
    defer_free_n = w;
+   if (freed)
+      free_khandles(batch, freed);
    return freed;
 }
 
@@ -320,31 +380,25 @@ alloc_uhandle(void)
    return 0;
 }
 
-static bool
-is_prime_handle(uint32_t h)
-{
-   for (int i = 0; i < MAX_PRIME; i++)
-      if (primes[i].handle == h)
-         return true;
-   return false;
-}
-
 /* Reclaim kernel pages + GPU VA from Mesa's DONTNEED-cached BOs until evictable_bytes <= target_bytes. */
 static unsigned
 purge_evictable(uint64_t target_bytes, bool large_only)
 {
-   unsigned purged_n = 0;
+   uint32_t batch[64];
+   unsigned nb = 0, purged_n = 0;
    for (uint32_t h = 1; h <= MAX_BOS && evictable_bytes > target_bytes; h++) {
       struct hbo *bo = &bos[h];
       if (!bo->in_use || !bo->evictable || bo->purged || !bo->khandle)
          continue;
       if (large_only && bo->size < (1024u * 1024u))
          continue;
-      if (bo_busy(h) || is_prime_handle(h))
+      if (bo_busy(h) || bo->is_prime)
          continue;
-      uint64_t in = bo->khandle;
-      call(SEL_FREE, &in, 1, NULL, 0);
-      st.frees++;
+      batch[nb++] = bo->khandle;
+      if (nb == 64) {
+         free_khandles(batch, nb);
+         nb = 0;
+      }
       evictable_bytes -= bo->size;
       bo_last_job[h] = 0;
       bo->khandle = 0;
@@ -355,6 +409,8 @@ purge_evictable(uint64_t target_bytes, bool large_only)
       bo->purged = true;
       purged_n++;
    }
+   if (nb)
+      free_khandles(batch, nb);
    return purged_n;
 }
 
@@ -369,9 +425,10 @@ create_bo(struct drm_panfrost_create_bo *req)
       herodrm_log("CREATE_BO: userspace BO handle table full");
       return fail(ENOMEM);
    }
-   uint64_t in = size, out[3] = {0};
+   uint32_t nout = (kcaps & 1u) ? 4 : 3;
+   uint64_t in = size, out[4] = {0};
    uint64_t t0 = now_ns();
-   uint32_t kr = call(SEL_CREATE, &in, 1, out, 3);
+   uint32_t kr = call(SEL_CREATE, &in, 1, out, nout);
    if (kr || out[0] == 0 || out[0] > MAX_BOS) {
       unsigned df = defer_free_reap(false);
       unsigned p = purge_evictable(0, false);
@@ -380,7 +437,8 @@ create_bo(struct drm_panfrost_create_bo *req)
          p += purge_evictable(0, false);
       }
       if (df > 0 || p > 0) {
-         kr = call(SEL_CREATE, &in, 1, out, 3);
+         memset(out, 0, sizeof(out));
+         kr = call(SEL_CREATE, &in, 1, out, nout);
          if (kr == 0 && out[0] > 0 && out[0] <= MAX_BOS && p > 0)
             herodrm_log("CREATE_BO %llu B recovered after purging %u cached BOs (%u deferred)",
                         (unsigned long long)size, p, df);
@@ -401,9 +459,12 @@ create_bo(struct drm_panfrost_create_bo *req)
    /* Mesa takes the BO's size from here (pan_kmod_bo_init): a capped heap
     * must not be described to the tiler as the size asked for. */
    req->size = (uint32_t)out[2];
-   bos[u] = (struct hbo){ .khandle = (uint32_t)out[0], .va = out[1], .size = out[2], .in_use = true };
-   DBG("CREATE_BO %u (k%u): %llu bytes at 0x%llx flags 0x%x", req->handle, (unsigned)out[0],
-       (unsigned long long)out[2], (unsigned long long)out[1], req->flags);
+   bos[u] = (struct hbo){
+      .khandle = (uint32_t)out[0], .va = out[1], .size = out[2],
+      .cpu = (nout == 4) ? out[3] : 0, .in_use = true
+   };
+   DBG("CREATE_BO %u (k%u): %llu bytes at 0x%llx cpu 0x%llx flags 0x%x", req->handle, (unsigned)out[0],
+       (unsigned long long)out[2], (unsigned long long)out[1], (unsigned long long)bos[u].cpu, req->flags);
    return 0;
 }
 
@@ -427,15 +488,17 @@ free_bo(uint32_t handle)
       evictable_bytes -= bos[handle].size;
       bos[handle].evictable = false;
    }
-   for (int i = 0; i < MAX_PRIME; i++)
-      if (primes[i].handle == handle) {      /* an imported surface: its stand-in descriptor goes too */
-         close(primes[i].fd);
-         primes[i].handle = 0;
-         primes[i].surface_id = 0;
-      }
-   if (kfifo_on && bo_last_job[handle] != 0) {
+   if (bos[handle].is_prime) {
+      for (int i = 0; i < MAX_PRIME; i++)
+         if (primes[i].handle == handle) {      /* an imported surface: its stand-in descriptor goes too */
+            close(primes[i].fd);
+            primes[i].handle = 0;
+            primes[i].surface_id = 0;
+         }
+   }
+   if (kfifo_on) {
       uint64_t need = bo_last_job[handle];
-      if (need == ENQ_BO_PENDING || need > __atomic_load_n(&kfifo_done, __ATOMIC_ACQUIRE)) {
+      if (need != 0 && (need == ENQ_BO_PENDING || need > kfifo_done_now())) {
          if (defer_free_n >= DEFER_FREE_MAX)
             defer_free_reap(false);
          if (defer_free_n < DEFER_FREE_MAX) {
@@ -447,6 +510,16 @@ free_bo(uint32_t handle)
             DBG("FREE_BO %u (deferred)", handle);
             return 0;
          }
+      } else if ((kcaps & 2u) && !bos[handle].is_prime && defer_free_n < DEFER_FREE_MAX) {
+         /* Batch idle BO frees with the next flush/reap so we pay 1 trap per batch instead of 1 per BO. */
+         defer_free[defer_free_n].khandle = bos[handle].khandle;
+         defer_free[defer_free_n].need_seq = 0;
+         defer_free_n++;
+         bo_last_job[handle] = 0;
+         memset(&bos[handle], 0, sizeof(bos[handle]));
+         if (defer_free_n >= 32)
+            defer_free_reap(false);
+         return 0;
       }
    }
    bo_wait(handle);
@@ -737,9 +810,12 @@ bo_busy(uint32_t handle)
       /* Still queued in our unsent batch: definitely busy, no need to break the batch or trap! */
       if (need == ENQ_BO_PENDING)
          return true;
-      if (need <= __atomic_load_n(&kfifo_done, __ATOMIC_ACQUIRE))
+      if (need <= kfifo_done_now())
          return false;
-      /* Rate-limit non-blocking kernel polls during Mesa's BO cache scans (once per 200 us). */
+      /* With shared kernel status page (0398), kfifo_done_now() is already live (0 syscalls!). */
+      if (kstatus)
+         return true;
+      /* Fallback on older kernel: rate-limit non-blocking kernel polls (once per 200 us). */
       uint64_t now = now_ns();
       if (now - kfifo_poll_ns >= 200000ull) {
          kfifo_wait(0, true);
@@ -767,7 +843,7 @@ bo_wait(uint32_t handle)
          kfifo_flush_batch();
          need = bo_last_job[handle];
       }
-      if (need > __atomic_load_n(&kfifo_done, __ATOMIC_ACQUIRE)) {
+      if (need > kfifo_done_now()) {
          uint64_t t0 = now_ns();
          kfifo_wait(need == ENQ_BO_PENDING ? 0 : need, false);
          st.w_calls[0]++;
@@ -812,24 +888,23 @@ submit(struct drm_panfrost_submit *s)
       }
       if (!kfifo_on)
          async_on = want_async && pthread_create(&thread, NULL, queue_worker, NULL) == 0;
-      herodrm_log("submits are %s",
-                  kfifo_batch_on ? "kernel FIFO batched (0376)" :
+      herodrm_log("submits are %s (status=%d caps=%#x)",
+                  kfifo_batch_on ? "kernel FIFO batched" :
                   kfifo_on ? "kernel FIFO (0357)" :
-                  async_on ? "queued + batched (HERO_ASYNC=1)" : "synchronous (HERO_ASYNC=0)");
+                  async_on ? "queued + batched (HERO_ASYNC=1)" : "synchronous (HERO_ASYNC=0)",
+                  kstatus != NULL, kcaps);
    }
    if (kfifo_batch_on) {
       if (s->jc == 0)
          return 0;
       uint8_t job_idx = (uint8_t)enq_n;
-      enq_pairs[2 * enq_n] = s->jc;
-      enq_pairs[2 * enq_n + 1] = js;
-      enq_n++;
-      submits++;
-      st.submits++;
+      bool touches_prime = false;
       const uint32_t *handles = (const uint32_t *)(uintptr_t)s->bo_handles;
       for (uint32_t i = 0; i < s->bo_handle_count; i++) {
          uint32_t h = handles[i];
          if (h && h <= MAX_BOS) {
+            if (bos[h].is_prime)
+               touches_prime = true;
             if (bo_last_job[h] != ENQ_BO_PENDING) {
                if (enq_nbos < 512)
                   enq_bos[enq_nbos++] = h;
@@ -838,6 +913,15 @@ submit(struct drm_panfrost_submit *s)
             enq_bo_job[h] = job_idx;
          }
       }
+      /* Bit 1 of js word (when kcaps & 4): external/display-visible write requiring full L2 flush. */
+      uint64_t js_word = js;
+      if ((kcaps & 4u) && js == 0 && touches_prime)
+         js_word |= 2u;
+      enq_pairs[2 * enq_n] = s->jc;
+      enq_pairs[2 * enq_n + 1] = js_word;
+      enq_n++;
+      submits++;
+      st.submits++;
       if (s->out_sync && s->out_sync <= MAX_SYNCOBJ) {
          if (syncobj_seq[s->out_sync] != ENQ_BO_PENDING) {
             if (enq_nsyncs < 64)
@@ -1088,7 +1172,7 @@ herodrm_surface_import(uint32_t surface_id, struct herodrm_surface *info)
          uint32_t u = alloc_uhandle();
          int fd = (slot >= 0 && u != 0) ? open("/dev/null", O_RDONLY | O_CLOEXEC) : -1;
          if (fd >= 0) {
-            bos[u] = (struct hbo){ .khandle = (uint32_t)out[0], .va = out[1], .size = out[2], .in_use = true };
+            bos[u] = (struct hbo){ .khandle = (uint32_t)out[0], .va = out[1], .size = out[2], .in_use = true, .is_prime = true };
             primes[slot].fd = fd;
             primes[slot].handle = u;
             primes[slot].surface_id = surface_id;
@@ -1117,7 +1201,7 @@ herodrm_bo_sync(uint32_t handle)
 {
    pthread_mutex_lock(&lock);
    uint64_t t0 = now_ns();
-   queue_drain();
+   bo_wait(handle);
    st.w_calls[3]++;
    st.w_ns[3] += now_ns() - t0;
    struct hbo *bo = lookup(handle);
@@ -1162,15 +1246,23 @@ herodrm_surface_forget(uint32_t surface_id)
          primes[i].handle = 0;
          primes[i].surface_id = 0;
          if (u <= MAX_BOS && bos[u].in_use && !bos[u].purged && bos[u].khandle) {
-            bo_wait(u);
+            uint64_t need = bo_last_job[u];
+            if (kfifo_on && need != 0 && (need == ENQ_BO_PENDING || need > kfifo_done_now()) && defer_free_n < DEFER_FREE_MAX) {
+               defer_free[defer_free_n].khandle = bos[u].khandle;
+               defer_free[defer_free_n].need_seq = need;
+               defer_free_n++;
+            } else {
+               bo_wait(u);
+               uint64_t in = bos[u].khandle;
+               call(SEL_FREE, &in, 1, NULL, 0);
+               st.frees++;
+            }
             bo_last_job[u] = 0;
-            uint64_t in = bos[u].khandle;
-            call(SEL_FREE, &in, 1, NULL, 0);
-            st.frees++;
             bos[u].khandle = 0;
             bos[u].va = 0;
             bos[u].size = 0;
             bos[u].cpu = 0;
+            bos[u].is_prime = false;
             bos[u].purged = true;
          }
       }
@@ -1288,7 +1380,7 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles, int64_t timeout_
       }
 
       /* Fast path: syncobj already signaled (0 syscalls, 0 GPU stall!). */
-      if (need == 0 || need <= __atomic_load_n(&kfifo_done, __ATOMIC_ACQUIRE)) {
+      if (need == 0 || need <= kfifo_done_now()) {
          pthread_mutex_unlock(&lock);
          if (first_signaled)
             *first_signaled = first_idx;
@@ -1299,10 +1391,19 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles, int64_t timeout_
       clock_gettime(CLOCK_MONOTONIC, &ts);
       int64_t now_mono = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
       if (timeout_nsec <= now_mono) {
+         if (!kstatus) {
+            uint64_t now = now_ns();
+            if (now - kfifo_poll_ns >= 200000ull)
+               kfifo_wait(0, true);
+            if (need <= __atomic_load_n(&kfifo_done, __ATOMIC_ACQUIRE)) {
+               pthread_mutex_unlock(&lock);
+               if (first_signaled)
+                  *first_signaled = first_idx;
+               return 0;
+            }
+         }
          pthread_mutex_unlock(&lock);
-         if (first_signaled)
-            *first_signaled = first_idx;
-         return 0;
+         return fail(ETIME);
       }
 
       uint64_t t0 = now_ns();
@@ -1374,20 +1475,50 @@ drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point, uint32_t src
    return 0;
 }
 
-/* A sync file is a /dev/null descriptor: already signaled. (Mesa treats
- * -1 as a failed export and makes no fence.) */
+/* Preserve the syncobj's GPU seq across Panfrost's ExportSyncFile -> ImportSyncFile fence snapshot. */
 EXPORT int
 drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd)
 {
-   (void)fd; (void)handle;
-   *sync_file_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-   return *sync_file_fd < 0 ? -1 : 0;
+   (void)fd;
+   int sfd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+   if (sfd < 0)
+      return -1;
+   pthread_mutex_lock(&lock);
+   if (handle && handle <= MAX_SYNCOBJ && syncobj_seq[handle] == ENQ_BO_PENDING)
+      kfifo_flush_batch();
+   uint64_t seq = (handle && handle <= MAX_SYNCOBJ) ? syncobj_seq[handle] : 0;
+   int slot = -1;
+   for (int i = 0; i < MAX_SYNC_FILES; i++)
+      if (sync_files[i].fd == sfd) {
+         slot = i;
+         break;
+      }
+   if (slot < 0)
+      slot = (int)(sync_file_next++ % MAX_SYNC_FILES);
+   sync_files[slot].fd = sfd;
+   sync_files[slot].seq = seq;
+   pthread_mutex_unlock(&lock);
+   *sync_file_fd = sfd;
+   return 0;
 }
 
 EXPORT int
 drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd)
 {
-   (void)fd; (void)handle; (void)sync_file_fd;
+   (void)fd;
+   pthread_mutex_lock(&lock);
+   uint64_t seq = 0;
+   for (int i = 0; i < MAX_SYNC_FILES; i++) {
+      if (sync_files[i].fd == sync_file_fd) {
+         seq = sync_files[i].seq;
+         sync_files[i].fd = -1;
+         sync_files[i].seq = 0;
+         break;
+      }
+   }
+   if (handle && handle <= MAX_SYNCOBJ)
+      syncobj_seq[handle] = seq;
+   pthread_mutex_unlock(&lock);
    return 0;
 }
 

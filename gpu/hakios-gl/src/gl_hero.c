@@ -30,6 +30,7 @@ extern void OSMesaDestroyContext(OSMesaContext context);
 extern void glGetIntegerv(unsigned name, int *value);
 extern int OSMesaSweetActive(void);
 extern int OSMesaSweetAttachDirect(unsigned name, uint32_t surface_id);
+extern int OSMesaSweetWrapTexture(unsigned name, uint32_t surface_id, int kind, unsigned w, unsigned h);
 extern void OSMesaSweetDirectSync(uint32_t surface_id);
 extern void OSMesaSweetForgetSurface(uint32_t surface_id);
 
@@ -91,6 +92,19 @@ hakios_gl_surface_texture(struct hakios_gl *gl, uint32_t surface)
 	}
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
 	return bound != 0 && OSMesaSweetAttachDirect((unsigned)bound, surface);
+}
+
+int
+hakios_gl_surface_texture_rgba(struct hakios_gl *gl, uint32_t surface, unsigned w, unsigned h)
+{
+	int bound = 0;
+
+	(void)gl;
+	if (!OSMesaSweetActive()) {
+		return 0;
+	}
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+	return bound != 0 && OSMesaSweetWrapTexture((unsigned)bound, surface, 4, w, h);
 }
 
 /*

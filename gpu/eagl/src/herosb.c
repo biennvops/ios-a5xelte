@@ -418,6 +418,22 @@ static void (*wallpaper_effect_cfg_was)(id, SEL);
 static unsigned wallpaper_effect_fixed;
 #define EFFECT_BLUR_TAG 0x48455231
 
+static long
+blur_style_for_wallpaper(long wp_style)
+{
+   switch (wp_style) {
+   case 4: case 5: case 6: case 7: case 9: case 10: case 11: case 12:
+   case 22: case 23: case 25: case 26:
+      return 1;  /* UIBlurEffectStyleLight */
+   case 8: case 15:
+      return 2;  /* UIBlurEffectStyleDark */
+   case 3: case 13: case 14: case 28: case 29: case 30:
+      return 10; /* UIBlurEffectStyleSystemChromeMaterial */
+   default:
+      return -1; /* style <= 2 (invalid/Normal/Hidden/Black) or TintOnly: no blur view */
+   }
+}
+
 static void
 my_wallpaper_effect_cfg(id self, SEL cmd)
 {
@@ -425,7 +441,8 @@ my_wallpaper_effect_cfg(id self, SEL cmd)
       wallpaper_effect_cfg_was(self, cmd);
    id blur_view = send0(self, "blurView");
    long style = ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("wallpaperStyle"));
-   BOOL needs_blur = ((BOOL (*)(id, SEL, long))objc_msgSend)(self, sel_registerName("_needsBlurViewForStyle:"), style);
+   BOOL needs_blur = style > 2 && ((BOOL (*)(id, SEL, long))objc_msgSend)(self, sel_registerName("_needsBlurViewForStyle:"), style);
+   long ube_style = needs_blur ? blur_style_for_wallpaper(style) : -1;
    if (blur_view) {
       ((void (*)(id, SEL, BOOL))objc_msgSend)(blur_view, sel_registerName("setHidden:"), YES);
       ((void (*)(id, SEL, double))objc_msgSend)(blur_view, sel_registerName("setAlpha:"), 0.0);
@@ -436,17 +453,16 @@ my_wallpaper_effect_cfg(id self, SEL cmd)
       ((void (*)(id, SEL, double))objc_msgSend)(tblur, sel_registerName("setAlpha:"), 0.0);
    }
    id live = ((id (*)(id, SEL, long))objc_msgSend)(self, sel_registerName("viewWithTag:"), EFFECT_BLUR_TAG);
-   if (!needs_blur) {
+   if (ube_style < 0) {
       if (live)
          ((void (*)(id, SEL, BOOL))objc_msgSend)(live, sel_registerName("setHidden:"), YES);
       return;
    }
    ((void (*)(id, SEL, BOOL))objc_msgSend)(self, sel_registerName("setOpaque:"), NO);
-   if (!live) {
-      Class ube = objc_getClass("UIBlurEffect"), uve = objc_getClass("UIVisualEffectView");
-      if (ube && uve) {
-         /* UIBlurEffectStyleSystemChromeMaterial = 10 (adapts to Light & Dark mode) */
-         id eff = ((id (*)(id, SEL, long))objc_msgSend)((id)ube, sel_registerName("effectWithStyle:"), 10);
+   Class ube = objc_getClass("UIBlurEffect"), uve = objc_getClass("UIVisualEffectView");
+   if (ube && uve) {
+      id eff = ((id (*)(id, SEL, long))objc_msgSend)((id)ube, sel_registerName("effectWithStyle:"), ube_style);
+      if (!live) {
          live = ((id (*)(id, SEL, id))objc_msgSend)(send0((id)uve, "alloc"), sel_registerName("initWithEffect:"), eff);
          if (live) {
             rect_t bounds = ((rect_t (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
@@ -456,8 +472,10 @@ my_wallpaper_effect_cfg(id self, SEL cmd)
             ((void (*)(id, SEL, BOOL))objc_msgSend)(live, sel_registerName("setUserInteractionEnabled:"), NO);
             ((void (*)(id, SEL, id, long))objc_msgSend)(self, sel_registerName("insertSubview:atIndex:"), live, 0);
             if (++wallpaper_effect_fixed <= 8)
-               herodrm_log("herosb: live UIVisualEffectView in %s (style %ld)", object_getClassName(self), style);
+               herodrm_log("herosb: live UIVisualEffectView in %s (style %ld -> blur %ld)", object_getClassName(self), style, ube_style);
          }
+      } else if (eff) {
+         ((void (*)(id, SEL, id))objc_msgSend)(live, sel_registerName("setEffect:"), eff);
       }
    }
    if (live)

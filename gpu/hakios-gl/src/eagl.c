@@ -235,6 +235,7 @@ struct image {
 	bool invert, drawn;
 	bool shared;                    /* the texture is the surface's memory: nothing to copy */
 	GLuint mirror;                  /* a texture that is the surface's memory, which the GPU copies the frame into (blit_targets) */
+	GLuint read_fbo, write_fbo;     /* cached FBOs for fast target_to_surface mirror blit */
 	bool wrapped;                   /* the surface is memory of somebody's with a surface made around it */
 	bool alpha_first;               /* its pixels are opacity, blue, green, red in memory: see my_attachImage() */
 	bool deep;                      /* (Galaxy S7 port) a 'b3a8' surface drawn into: see deep_to_bgra() */
@@ -275,21 +276,30 @@ struct eagl {
 	GLuint vibrant, masking;        /* two more: what a colour matrix does to what is behind, and to the layer */
 	int blended;                    /* blending is off for such a draw, to be put back after it */
 	bool no_vibrant;                /* the first of the two could not be made */
-	GLint vibrant_matrix, vibrant_colours, masking_matrix, masking_colours;
+	GLint vibrant_matrix, vibrant_colours, vibrant_sover, masking_matrix, masking_colours;
 	GLuint vibrant_copy, backdrop;  /* (Galaxy S7 port) "vcm" from a copy of what is behind: see vibrant_copy_fragment */
-	GLint vibrant_copy_matrix, vibrant_copy_colours, vibrant_copy_origin;
+	GLint vibrant_copy_matrix, vibrant_copy_colours, vibrant_copy_origin, vibrant_copy_sover;
 	bool backdrop_bound;            /* the copy is on unit BACKDROP_UNIT until plain_draw_end() */
 	GLbitfield unclear;             /* a glClear put off until the next draw (clear_now()), and what it was to be made with */
 	GLint unclear_box[4];
 	GLfloat unclear_colour[4];
 	GLboolean unclear_boxed;
 	struct group_texture *groups;   /* CoreAnimation's textures: which are groups with a vibrant layer in them (group_draw_begin()) */
+	unsigned active_vibrant_groups; /* count of textures currently in GROUP_VIBRANT state (O(1) fast path) */
 	GLuint group_cover, group_over, group_flat;     /* ... and our programs for them */
 	bool group_failed;
-	GLint group_cover_matrix, group_cover_texmat, group_over_matrix, group_over_texmat, group_over_colours;
+	GLint group_cover_matrix, group_cover_texmat, group_over_matrix, group_over_texmat, group_over_colours, group_over_sover;
 	GLint group_flat_matrix, group_flat_colour;
 	GLboolean group_blend;          /* the blending a draw of those had, to be put back after it */
 	GLint group_blend_func[4];
+	/* Shadowed GL state (eliminates glGet* / glIsEnabled stalls & redundant state churn; glthread-friendly) */
+	bool blend_enabled, scissor_enabled;
+	GLint scissor_box[4], viewport[4];
+	GLfloat clear_color[4];
+	GLenum blend_src_rgb, blend_dst_rgb, blend_src_a, blend_dst_a;
+	uint32_t attrib_enabled_mask;
+	GLfloat matrix_buf[16];
+	bool matrix_valid;
 	GLuint box;                     /* and one that makes a picture eight times smaller */
 	GLint box_matrix, box_places;
 	GLuint blur4;                   /* and for the four samples of a shadow's blur (blur4_fragment) */
@@ -353,6 +363,16 @@ static float trace_middle[2];                   /* ... which is here, as CoreAni
 static int trace_listed;                        /* the draw at hand is one of them */
 static int all_shaders;                         /* boot-arg glshaders=1: the text of every shader, not of the first two */
 static struct group_texture *group_of(struct eagl *e, GLuint texture);
+static inline void
+group_set_state(struct eagl *e, struct group_texture *g, uint8_t st)
+{
+	if (g->state == GROUP_VIBRANT && st != GROUP_VIBRANT && e->active_vibrant_groups > 0) {
+		e->active_vibrant_groups--;
+	} else if (g->state != GROUP_VIBRANT && st == GROUP_VIBRANT) {
+		e->active_vibrant_groups++;
+	}
+	g->state = st;
+}
 static __thread struct eagl *current;
 static struct eagl *contexts[8];
 static uint32_t slot_calls[SLOTS];
@@ -593,6 +613,12 @@ image_new(struct eagl *e, GLuint texture, IOSurfaceRef surface)
 			e->image_slot[texture] = (uint16_t)(idx + 1);
 		}
 	} else {
+		if (image->read_fbo != 0) {
+			glDeleteFramebuffers(1, &image->read_fbo);
+		}
+		if (image->write_fbo != 0) {
+			glDeleteFramebuffers(1, &image->write_fbo);
+		}
 		if (image->mirror != 0) {
 			glDeleteTextures(1, &image->mirror);
 		}
@@ -614,6 +640,12 @@ image_forget(struct eagl *e, GLuint texture)
 	if (image != NULL) {
 		unsigned idx = (unsigned)(image - e->images);
 		uint32_t sid = (image->shared || image->mirror != 0) ? IOSurfaceGetID(image->surface) : 0;
+		if (image->read_fbo != 0) {
+			glDeleteFramebuffers(1, &image->read_fbo);
+		}
+		if (image->write_fbo != 0) {
+			glDeleteFramebuffers(1, &image->write_fbo);
+		}
 		if (image->mirror != 0) {
 			glDeleteTextures(1, &image->mirror);
 		}
@@ -709,10 +741,19 @@ surface_shared(struct eagl *e, struct image *image)
 {
 	IOSurfaceRef surface = image->surface;
 
-	if (!share_surfaces || image->invert || image->alpha_first || image->format != GL_BGRA || image->type != GL_UNSIGNED_BYTE ||
+	if (!share_surfaces || image->invert || image->alpha_first || image->type != GL_UNSIGNED_BYTE ||
 	    image->plane != 0 || (size_t)image->width != IOSurfaceGetWidth(surface) ||
-	    (size_t)image->height != IOSurfaceGetHeight(surface) ||
-	    !hakios_gl_surface_texture(e->gl, IOSurfaceGetID(surface))) {
+	    (size_t)image->height != IOSurfaceGetHeight(surface)) {
+		e->refused++;
+		return false;
+	}
+	bool ok = false;
+	if (image->format == GL_BGRA) {
+		ok = hakios_gl_surface_texture(e->gl, IOSurfaceGetID(surface)) != 0;
+	} else if (image->format == GL_RGBA && !image->target) {
+		ok = hakios_gl_surface_texture_rgba(e->gl, IOSurfaceGetID(surface), (unsigned)image->width, (unsigned)image->height) != 0;
+	}
+	if (!ok) {
 		e->refused++;
 		return false;
 	}
@@ -1003,32 +1044,32 @@ target_to_surface(struct eagl *e, struct image *image)
 
 	image->drawn = false;
 	if (image->mirror != 0) {
-		GLint read = 0, draw = 0;
-		GLboolean scissored = glIsEnabled(GL_SCISSOR_TEST);
+		bool scissored = e->scissor_enabled;
 
 		/* the frame into the surface's memory, by the GPU (blit_targets); upside down if it is drawn so */
-		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
-		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
-		if (e->reader == 0) {
-			glGenFramebuffers(1, &e->reader);
+		if (image->read_fbo == 0) {
+			glGenFramebuffers(1, &image->read_fbo);
+			glBindFramebuffer(GL_READ_FRAMEBUFFER, image->read_fbo);
+			glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
+		} else {
+			glBindFramebuffer(GL_READ_FRAMEBUFFER, image->read_fbo);
 		}
-		if (e->writer == 0) {
-			glGenFramebuffers(1, &e->writer);
+		if (image->write_fbo == 0) {
+			glGenFramebuffers(1, &image->write_fbo);
+			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, image->write_fbo);
+			glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->mirror, 0);
+		} else {
+			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, image->write_fbo);
 		}
 		if (scissored) {
 			glDisable(GL_SCISSOR_TEST);
 		}
-		glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
-		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
-		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
-		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->mirror, 0);
 		glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
 		    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 		if (scissored) {
 			glEnable(GL_SCISSOR_TEST);
 		}
-		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
-		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+		glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
 		if (IOSurfaceLock(surface, 0, NULL) == 0) {
 			IOSurfaceUnlock(surface, 0, NULL);
 		}
@@ -1530,9 +1571,13 @@ my_glBindTexture(void *context, GLenum target, GLuint texture)
 	if (eagl_tracing) {
 		eagl_trace("glBindTexture(%#x, %u)\n", target, texture);
 	}
-	glBindTexture(target, texture);
 	if (target == GL_TEXTURE_2D && e->unit < 8) {
-		e->bound[e->unit] = texture;
+		if (e->bound[e->unit] != texture) {
+			e->bound[e->unit] = texture;
+			glBindTexture(target, texture);
+		}
+	} else {
+		glBindTexture(target, texture);
 	}
 	if (texture != 0 && e->image_count != 0 && (image = image_of(e, texture)) != NULL) {
 		if (image->shared) {
@@ -1564,16 +1609,16 @@ my_glClear(void *context, GLbitfield mask)
 		struct group_texture *g = group_of(e, e->colour);
 
 		if (g != NULL) {
-			g->state = GROUP_FRESH;         /* (a group about to be drawn: see group_draw_begin()) */
+			group_set_state(e, g, GROUP_FRESH); /* (a group about to be drawn: see group_draw_begin()) */
 		}
 	}
 	struct image *target_img = e->colour != 0 ? image_of(e, e->colour) : NULL;
 	if (vblur_on && e->colour != 0 && (target_img == NULL || !target_img->target)) {
 		/* what is about to be cleared may be what the next draw reads: see reads_what_it_writes() */
 		e->unclear = mask;
-		e->unclear_boxed = glIsEnabled(GL_SCISSOR_TEST);
-		glGetIntegerv(GL_SCISSOR_BOX, e->unclear_box);
-		glGetFloatv(GL_COLOR_CLEAR_VALUE, e->unclear_colour);
+		e->unclear_boxed = e->scissor_enabled;
+		memcpy(e->unclear_box, e->scissor_box, sizeof(e->unclear_box));
+		memcpy(e->unclear_colour, e->clear_color, sizeof(e->unclear_colour));
 	} else {
 		glClear(mask);
 	}
@@ -2053,6 +2098,7 @@ static const char vibrant_fragment[] =
     "#extension GL_EXT_shader_framebuffer_fetch : require\n"
     "uniform lowp sampler2D texture0;\n"
     "uniform mediump vec4 colours[5];\n"
+    "uniform lowp float source_over;\n"
     "in lowp vec4 color;\n"
     "in highp vec2 texcoord;\n"
     "layout(location = 0) inout highp vec4 result;\n"
@@ -2061,10 +2107,14 @@ static const char vibrant_fragment[] =
     "  mediump vec4 behind = result, s = behind;\n"
     "  s.rgb = s.rgb / max(s.a, .005);\n"
     "  s = s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4];\n"
-    "  s.a = clamp(s.a, 0., 1.);\n"
-    "  mediump float a = s.a * layer.a;\n"
-    "  s.rgb = clamp(s.rgb, 0., 1.);\n"
-    "  result = vec4(s.rgb * a, a) + behind * (1. - a);\n"
+    "  mediump float sa = clamp(s.a, 0., 1.);\n"
+    "  mediump vec3 srgb = clamp(s.rgb * s.a, 0., 1.);\n"
+    "  if (source_over > 0.5) {\n"
+    "    mediump vec4 src = vec4(srgb, sa) * layer.a;\n"
+    "    result = src + behind * (1. - src.a);\n"
+    "  } else {\n"
+    "    result = mix(behind, vec4(srgb, sa), layer.a);\n"
+    "  }\n"
     "}\n";
 /*
  * Galaxy S7 port: with boot-arg glfetch=0, which keeps EXT_shader_framebuffer_fetch from CoreAnimation,
@@ -2079,6 +2129,7 @@ static const char vibrant_copy_fragment[] =
     "uniform mediump sampler2D backdrop;\n"
     "uniform mediump vec4 colours[5];\n"
     "uniform highp vec2 origin;\n"
+    "uniform lowp float source_over;\n"
     "in lowp vec4 color;\n"
     "in highp vec2 texcoord;\n"
     "out highp vec4 result;\n"
@@ -2087,10 +2138,14 @@ static const char vibrant_copy_fragment[] =
     "  mediump vec4 behind = texelFetch(backdrop, ivec2(gl_FragCoord.xy - origin), 0), s = behind;\n"
     "  s.rgb = s.rgb / max(s.a, .005);\n"
     "  s = s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4];\n"
-    "  s.a = clamp(s.a, 0., 1.);\n"
-    "  mediump float a = s.a * layer.a;\n"
-    "  s.rgb = clamp(s.rgb, 0., 1.);\n"
-    "  result = vec4(s.rgb * a, a) + behind * (1. - a);\n"
+    "  mediump float sa = clamp(s.a, 0., 1.);\n"
+    "  mediump vec3 srgb = clamp(s.rgb * s.a, 0., 1.);\n"
+    "  if (source_over > 0.5) {\n"
+    "    mediump vec4 src = vec4(srgb, sa) * layer.a;\n"
+    "    result = src + behind * (1. - src.a);\n"
+    "  } else {\n"
+    "    result = mix(behind, vec4(srgb, sa), layer.a);\n"
+    "  }\n"
     "}\n";
 static const char masking_fragment[] =
     "#version 300 es\n"
@@ -2425,8 +2480,7 @@ vblur_level(struct eagl *e, int from)
 {
 	GLuint picture = e->bound[0];
 	struct vblur_chain *chain;
-	GLint view[4], box[4], width = 0, height = 0, to = from + 1;
-	GLboolean scissored, blended;
+	GLint width = 0, height = 0, to = from + 1;
 	GLuint source;
 
 	if (from < 0 || to >= VBLUR_LEVELS || picture == 0) {
@@ -2487,14 +2541,14 @@ vblur_level(struct eagl *e, int from)
 		chain->level_height[to] = h;
 	}
 	source = from == 0 ? picture : chain->level[from];
-	glGetIntegerv(GL_VIEWPORT, view);
-	glGetIntegerv(GL_SCISSOR_BOX, box);
-	scissored = glIsEnabled(GL_SCISSOR_TEST);
-	blended = glIsEnabled(GL_BLEND);
 	glBindFramebuffer(GL_FRAMEBUFFER, chain->framebuffer[to]);
 	glViewport(0, 0, chain->level_width[to], chain->level_height[to]);
-	glDisable(GL_SCISSOR_TEST);
-	glDisable(GL_BLEND);
+	if (e->scissor_enabled) {
+		glDisable(GL_SCISSOR_TEST);
+	}
+	if (e->blend_enabled) {
+		glDisable(GL_BLEND);
+	}
 	glUseProgram(e->halve);
 	glBindTexture(GL_TEXTURE_2D, source);
 	glUniform2f(e->halve_texel, 1.0f / (float)(from == 0 ? chain->width : chain->level_width[from]),
@@ -2504,10 +2558,13 @@ vblur_level(struct eagl *e, int from)
 	/* back as it was */
 	glBindTexture(GL_TEXTURE_2D, picture);
 	glUseProgram(0);
-	(blended ? glEnable : glDisable)(GL_BLEND);
-	(scissored ? glEnable : glDisable)(GL_SCISSOR_TEST);
-	glScissor(box[0], box[1], box[2], box[3]);
-	glViewport(view[0], view[1], view[2], view[3]);
+	if (e->blend_enabled) {
+		glEnable(GL_BLEND);
+	}
+	if (e->scissor_enabled) {
+		glEnable(GL_SCISSOR_TEST);
+	}
+	glViewport(e->viewport[0], e->viewport[1], e->viewport[2], e->viewport[3]);
 	glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
 	glActiveTexture(GL_TEXTURE0 + e->unit);
 }
@@ -2522,24 +2579,32 @@ reads_what_it_writes(struct eagl *e)
 static void
 clear_now(struct eagl *e)
 {
-	GLint box[4] = { 0, 0, 0, 0 };
-	GLfloat colour[4] = { 0, 0, 0, 0 };
-	GLboolean boxed;
-
 	if (e->unclear == 0) {
 		return;
 	}
-	boxed = glIsEnabled(GL_SCISSOR_TEST);
-	glGetIntegerv(GL_SCISSOR_BOX, box);
-	glGetFloatv(GL_COLOR_CLEAR_VALUE, colour);
-	(e->unclear_boxed ? glEnable : glDisable)(GL_SCISSOR_TEST);
-	glScissor(e->unclear_box[0], e->unclear_box[1], e->unclear_box[2], e->unclear_box[3]);
-	glClearColor(e->unclear_colour[0], e->unclear_colour[1], e->unclear_colour[2], e->unclear_colour[3]);
+	bool box_diff = memcmp(e->unclear_box, e->scissor_box, sizeof(e->unclear_box)) != 0;
+	bool col_diff = memcmp(e->unclear_colour, e->clear_color, sizeof(e->unclear_colour)) != 0;
+	bool sci_diff = (bool)e->unclear_boxed != e->scissor_enabled;
+	if (sci_diff) {
+		(e->unclear_boxed ? glEnable : glDisable)(GL_SCISSOR_TEST);
+	}
+	if (box_diff) {
+		glScissor(e->unclear_box[0], e->unclear_box[1], e->unclear_box[2], e->unclear_box[3]);
+	}
+	if (col_diff) {
+		glClearColor(e->unclear_colour[0], e->unclear_colour[1], e->unclear_colour[2], e->unclear_colour[3]);
+	}
 	glClear(e->unclear);
 	e->unclear = 0;
-	(boxed ? glEnable : glDisable)(GL_SCISSOR_TEST);
-	glScissor(box[0], box[1], box[2], box[3]);
-	glClearColor(colour[0], colour[1], colour[2], colour[3]);
+	if (sci_diff) {
+		(e->scissor_enabled ? glEnable : glDisable)(GL_SCISSOR_TEST);
+	}
+	if (box_diff) {
+		glScissor(e->scissor_box[0], e->scissor_box[1], e->scissor_box[2], e->scissor_box[3]);
+	}
+	if (col_diff) {
+		glClearColor(e->clear_color[0], e->clear_color[1], e->clear_color[2], e->clear_color[3]);
+	}
 }
 
 /* One of our programs, made: CoreAnimation's own vertex arrays go in at the places it has them. */
@@ -2796,7 +2861,7 @@ vblur_draw_begin(struct eagl *e, struct vblur_chain *chain, GLint enabled[4])
 		e->vblur_paint = glGetUniformLocation(e->vblur, "paint");
 	}
 	glUseProgram(e->vblur);
-	glUniformMatrix4fv(e->vblur_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
+	glUniformMatrix4fv(e->vblur_matrix, 1, 0, e->matrix_valid ? e->matrix_buf : identity);
 	glUniform1f(e->vblur_radius, function_values[FUNCTION_VARIABLE_BLUR][0]);
 	glUniform1i(e->vblur_levels, levels);
 	glUniform1f(e->vblur_normalize, function_values[FUNCTION_VARIABLE_BLUR][1]);
@@ -2808,7 +2873,7 @@ vblur_draw_begin(struct eagl *e, struct vblur_chain *chain, GLint enabled[4])
 	glActiveTexture(GL_TEXTURE0 + e->unit);
 	e->vblur_bound = true;
 	for (GLuint i = 0; i < 4; i++) {
-		glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
+		enabled[i] = (e->attrib_enabled_mask >> i) & 1u;
 		if (!enabled[i]) {
 			glEnableVertexAttribArray(i);
 		}
@@ -2893,6 +2958,7 @@ static const char group_over_fragment[] =
     "uniform lowp sampler2D texture0;\n"
     "uniform highp vec4 texmat;\n"
     "uniform mediump vec4 colours[5];\n"
+    "uniform lowp float source_over;\n"
     "in lowp vec4 color;\n"
     "in highp vec2 texcoord;\n"
     "layout(location = 0) inout highp vec4 result;\n"
@@ -2901,10 +2967,14 @@ static const char group_over_fragment[] =
     "  mediump vec4 behind = result, s = behind;\n"
     "  s.rgb = s.rgb / max(s.a, .005);\n"
     "  s = s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4];\n"
-    "  s.a = clamp(s.a, 0., 1.);\n"
-    "  mediump float a = s.a * layer.a;\n"
-    "  s.rgb = clamp(s.rgb, 0., 1.);\n"
-    "  result = vec4(s.rgb * a, a) + behind * (1. - a);\n"
+    "  mediump float sa = clamp(s.a, 0., 1.);\n"
+    "  mediump vec3 srgb = clamp(s.rgb * s.a, 0., 1.);\n"
+    "  if (source_over > 0.5) {\n"
+    "    mediump vec4 src = vec4(srgb, sa) * layer.a;\n"
+    "    result = src + behind * (1. - src.a);\n"
+    "  } else {\n"
+    "    result = mix(behind, vec4(srgb, sa), layer.a);\n"
+    "  }\n"
     "}\n";
 static const char group_flat_fragment[] =
     "#version 300 es\n"
@@ -2962,6 +3032,7 @@ group_programs(struct eagl *e)
 	e->group_over_matrix = glGetUniformLocation(e->group_over, "vertex_matrix");
 	e->group_over_texmat = glGetUniformLocation(e->group_over, "texmat");
 	e->group_over_colours = glGetUniformLocation(e->group_over, "colours");
+	e->group_over_sover = glGetUniformLocation(e->group_over, "source_over");
 	e->group_flat_matrix = glGetUniformLocation(e->group_flat, "vertex_matrix");
 	e->group_flat_colour = glGetUniformLocation(e->group_flat, "flat_colour");
 	return !e->group_failed;
@@ -2977,48 +3048,49 @@ group_flatten(struct eagl *e, GLuint texture, struct group_texture *g)
 {
 	static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 	static const GLfloat corners[8] = { -1, -1, 1, -1, -1, 1, 1, 1 };
-	GLint view[4], box[4], width = 0, height = 0, enabled[3];
-	GLboolean scissored, blending;
+	GLint width = 0, height = 0, enabled[3];
 	GLfloat flat[4], alpha = clamp01(g->colours[19]);
 
-	g->state = GROUP_NONE;
+	group_set_state(e, g, GROUP_NONE);
 	group_flattened++;
 	flat[3] = alpha;
 	for (int i = 0; i < 3; i++) {
-		flat[i] = clamp01(g->colours[16 + i] * alpha);
+		flat[i] = clamp01(g->colours[16 + i] * g->colours[19]);
 	}
-	glGetIntegerv(GL_VIEWPORT, view);
-	glGetIntegerv(GL_SCISSOR_BOX, box);
-	scissored = glIsEnabled(GL_SCISSOR_TEST);
-	blending = glIsEnabled(GL_BLEND);
-	glActiveTexture(GL_TEXTURE0);
-	glBindTexture(GL_TEXTURE_2D, texture);
-	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
-	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
-	glBindTexture(GL_TEXTURE_2D, e->bound[0]);
-	glActiveTexture(GL_TEXTURE0 + e->unit);
+	if (texture < IMAGE_INDEX_MAX && e->tex_w[texture] != 0 && e->tex_h[texture] != 0) {
+		width = e->tex_w[texture];
+		height = e->tex_h[texture];
+	} else {
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, texture);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+		glBindTexture(GL_TEXTURE_2D, e->bound[0]);
+		glActiveTexture(GL_TEXTURE0 + e->unit);
+	}
 	if (e->reader == 0) {
 		glGenFramebuffers(1, &e->reader);
 	}
 	glBindFramebuffer(GL_FRAMEBUFFER, e->reader);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
 	glViewport(0, 0, width, height);
-	glDisable(GL_SCISSOR_TEST);
+	if (e->scissor_enabled) {
+		glDisable(GL_SCISSOR_TEST);
+	}
 	if (flat[3] == 0) {
-		GLfloat colour[4];
-
 		/* (nothing by any coverage is nothing: the numbers add no opacity, as they do not in Control Center) */
-		glGetFloatv(GL_COLOR_CLEAR_VALUE, colour);
 		glClearColor(0, 0, 0, 0);
 		glClear(GL_COLOR_BUFFER_BIT);
-		glClearColor(colour[0], colour[1], colour[2], colour[3]);
+		glClearColor(e->clear_color[0], e->clear_color[1], e->clear_color[2], e->clear_color[3]);
 	} else if (group_programs(e)) {
-		glDisable(GL_BLEND);
+		if (e->blend_enabled) {
+			glDisable(GL_BLEND);
+		}
 		glUseProgram(e->group_flat);
 		glUniformMatrix4fv(e->group_flat_matrix, 1, 0, identity);
 		glUniform4fv(e->group_flat_colour, 1, flat);
 		for (GLuint i = 0; i < 3; i++) {
-			glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
+			enabled[i] = (e->attrib_enabled_mask >> i) & 1u;
 		}
 		glDisableVertexAttribArray(1);
 		glDisableVertexAttribArray(2);
@@ -3030,12 +3102,15 @@ group_flatten(struct eagl *e, GLuint texture, struct group_texture *g)
 			(enabled[i] ? glEnableVertexAttribArray : glDisableVertexAttribArray)(i);
 		}
 		glUseProgram(e->program);
-		(blending ? glEnable : glDisable)(GL_BLEND);
+		if (e->blend_enabled) {
+			glEnable(GL_BLEND);
+		}
 	}
 	glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
-	glViewport(view[0], view[1], view[2], view[3]);
-	glScissor(box[0], box[1], box[2], box[3]);
-	(scissored ? glEnable : glDisable)(GL_SCISSOR_TEST);
+	glViewport(e->viewport[0], e->viewport[1], e->viewport[2], e->viewport[3]);
+	if (e->scissor_enabled) {
+		glEnable(GL_SCISSOR_TEST);
+	}
 }
 
 /* A texture's contents are made anew (an upload, a copy into it): whatever it held is gone. */
@@ -3045,7 +3120,7 @@ group_forget(struct eagl *e, GLuint texture)
 	struct group_texture *g = e->groups != NULL && texture < GROUP_TEXTURES ? &e->groups[texture] : NULL;
 
 	if (g != NULL) {
-		g->state = GROUP_NONE;
+		group_set_state(e, g, GROUP_NONE);
 	}
 }
 
@@ -3082,15 +3157,23 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 {
 	static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 	static uint8_t said[90];
-	unsigned function = ca_context != NULL ? *(*(uint8_t **)((char *)ca_context + 0x10) + 0x10) : 90;
-	struct group_texture *into = group_of(e, e->colour), *from = NULL;
-	const GLfloat *colours = NULL;
-	GLfloat matrix[16], texmat[4] = { 1, 1, 0, 0 };
-	bool cover;
 
 	if (!group_vibrant_on || e->colour == 0 || e->framebuffer == 0) {
 		return 0;
 	}
+	/* Fast path: when no vibrant group is live and this is a normal programmed draw, just clear GROUP_FRESH. */
+	if (e->active_vibrant_groups == 0 && e->program != 0) {
+		if (e->groups != NULL && e->colour < GROUP_TEXTURES) {
+			e->groups[e->colour].state = GROUP_NONE;
+		}
+		return 0;
+	}
+	unsigned function = ca_context != NULL ? *(*(uint8_t **)((char *)ca_context + 0x10) + 0x10) : 90;
+	struct group_texture *into = group_of(e, e->colour), *from = NULL;
+	const GLfloat *colours = NULL;
+	GLfloat matrix[16], texmat[4] = { 1, 1, 0, 0 };
+	bool cover = false;
+
 	if (e->program == 0 && function == FUNCTION_VIBRANT_MATRIX && fetch_offered && function_given[function] == 20 &&
 	    e->bound[0] != 0 && e->bound[0] != e->colour && into != NULL && (into->state == GROUP_FRESH ||
 	    (into->state == GROUP_VIBRANT && memcmp(into->colours, function_values[function], sizeof(into->colours)) == 0))) {
@@ -3109,7 +3192,7 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 		}
 		texmat[0] = 1.f / (GLfloat)(width > 0 ? width : 1);
 		texmat[1] = 1.f / (GLfloat)(height > 0 ? height : 1);
-		memcpy(matrix, e->matrix != NULL ? e->matrix : identity, sizeof(matrix));
+		memcpy(matrix, e->matrix_valid ? e->matrix_buf : identity, sizeof(matrix));
 		colours = function_values[function];
 		cover = true;
 	} else if (e->program != 0 && e->bound[0] != 0 && e->bound[0] != e->colour && (from = group_of(e, e->bound[0])) != NULL &&
@@ -3137,55 +3220,57 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 	if (colours == NULL || !group_programs(e)) {
 		/* not one of ours: what it reads is what CoreAnimation drew, and what it draws into is no longer a
 		 * vibrant layer's coverage, nor empty */
-		for (unsigned unit = 0; unit < 4 && e->groups != NULL; unit++) {
-			group_read(e, e->bound[unit]);
+		if (e->active_vibrant_groups > 0 && e->groups != NULL) {
+			for (unsigned unit = 0; unit < 4; unit++) {
+				group_read(e, e->bound[unit]);
+			}
 		}
 		if (into != NULL) {
 			if (into->state == GROUP_VIBRANT) {
 				group_flatten(e, e->colour, into);
 			}
-			into->state = GROUP_NONE;
+			group_set_state(e, into, GROUP_NONE);
 		}
 		return 0;
 	}
 	clear_now(e);
+	e->group_blend = e->blend_enabled;
+	e->group_blend_func[0] = (GLint)e->blend_src_rgb;
+	e->group_blend_func[1] = (GLint)e->blend_dst_rgb;
+	e->group_blend_func[2] = (GLint)e->blend_src_a;
+	e->group_blend_func[3] = (GLint)e->blend_dst_a;
 	if (cover) {
 		glUseProgram(e->group_cover);
 		glUniformMatrix4fv(e->group_cover_matrix, 1, 0, matrix);
 		glUniform4fv(e->group_cover_texmat, 1, texmat);
-		e->group_blend = glIsEnabled(GL_BLEND);
-		glGetIntegerv(GL_BLEND_SRC_RGB, &e->group_blend_func[0]);
-		glGetIntegerv(GL_BLEND_DST_RGB, &e->group_blend_func[1]);
-		glGetIntegerv(GL_BLEND_SRC_ALPHA, &e->group_blend_func[2]);
-		glGetIntegerv(GL_BLEND_DST_ALPHA, &e->group_blend_func[3]);
-		glEnable(GL_BLEND);
+		if (!e->blend_enabled) {
+			glEnable(GL_BLEND);
+		}
 		glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 		if (into->state != GROUP_VIBRANT) {
 			memcpy(into->colours, colours, sizeof(into->colours));
 		}
-		into->state = GROUP_VIBRANT;
+		group_set_state(e, into, GROUP_VIBRANT);
 		group_covered++;
 	} else {
 		glUseProgram(e->group_over);
 		glUniformMatrix4fv(e->group_over_matrix, 1, 0, matrix);
 		glUniform4fv(e->group_over_texmat, 1, texmat);
 		glUniform4fv(e->group_over_colours, 5, colours);
-		e->group_blend = glIsEnabled(GL_BLEND);
-		glGetIntegerv(GL_BLEND_SRC_RGB, &e->group_blend_func[0]);
-		glGetIntegerv(GL_BLEND_DST_RGB, &e->group_blend_func[1]);
-		glGetIntegerv(GL_BLEND_SRC_ALPHA, &e->group_blend_func[2]);
-		glGetIntegerv(GL_BLEND_DST_ALPHA, &e->group_blend_func[3]);
-		glDisable(GL_BLEND);            /* (the program blends) */
+		glUniform1f(e->group_over_sover, e->blend_enabled ? 1.0f : 0.0f);
+		if (e->blend_enabled) {
+			glDisable(GL_BLEND);            /* (the program blends) */
+		}
 		if (into != NULL) {
 			if (into->state == GROUP_VIBRANT) {
 				group_flatten(e, e->colour, into);
 			}
-			into->state = GROUP_NONE;
+			group_set_state(e, into, GROUP_NONE);
 		}
 		group_laid++;
 	}
 	for (GLuint i = 0; i < 3; i++) {
-		glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
+		enabled[i] = (e->attrib_enabled_mask >> i) & 1u;
 		if (!enabled[i]) {
 			glEnableVertexAttribArray(i);
 		}
@@ -3272,20 +3357,19 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 			e->vibrant_copy_matrix = glGetUniformLocation(e->vibrant_copy, "vertex_matrix");
 			e->vibrant_copy_colours = glGetUniformLocation(e->vibrant_copy, "colours");
 			e->vibrant_copy_origin = glGetUniformLocation(e->vibrant_copy, "origin");
+			e->vibrant_copy_sover = glGetUniformLocation(e->vibrant_copy, "source_over");
 			glUseProgram(e->vibrant_copy);
 			glUniform1i(glGetUniformLocation(e->vibrant_copy, "backdrop"), BACKDROP_UNIT);
 			glGenTextures(1, &e->backdrop);
 		}
 		/* what is behind, as far as the draw can reach: the viewport, inside the scissor box if there is one */
-		glGetIntegerv(GL_VIEWPORT, box);
-		if (glIsEnabled(GL_SCISSOR_TEST)) {
-			GLint s[4], x0, y0, x1, y1;
-
-			glGetIntegerv(GL_SCISSOR_BOX, s);
-			x0 = box[0] > s[0] ? box[0] : s[0];
-			y0 = box[1] > s[1] ? box[1] : s[1];
-			x1 = box[0] + box[2] < s[0] + s[2] ? box[0] + box[2] : s[0] + s[2];
-			y1 = box[1] + box[3] < s[1] + s[3] ? box[1] + box[3] : s[1] + s[3];
+		memcpy(box, e->viewport, sizeof(box));
+		if (e->scissor_enabled) {
+			const GLint *s = e->scissor_box;
+			GLint x0 = box[0] > s[0] ? box[0] : s[0];
+			GLint y0 = box[1] > s[1] ? box[1] : s[1];
+			GLint x1 = box[0] + box[2] < s[0] + s[2] ? box[0] + box[2] : s[0] + s[2];
+			GLint y1 = box[1] + box[3] < s[1] + s[3] ? box[1] + box[3] : s[1] + s[3];
 			box[0] = x0;
 			box[1] = y0;
 			box[2] = x1 > x0 ? x1 - x0 : 0;
@@ -3304,15 +3388,16 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		e->backdrop_bound = true;
 		census_draw(e, function, CENSUS_VIBRANT);
 		glUseProgram(e->vibrant_copy);
-		glUniformMatrix4fv(e->vibrant_copy_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
+		glUniformMatrix4fv(e->vibrant_copy_matrix, 1, 0, e->matrix_valid ? e->matrix_buf : identity);
 		glUniform4fv(e->vibrant_copy_colours, 5, function_values[function]);
 		glUniform2f(e->vibrant_copy_origin, (GLfloat)box[0], (GLfloat)box[1]);
-		if (glIsEnabled(GL_BLEND)) {
+		glUniform1f(e->vibrant_copy_sover, e->blend_enabled ? 1.0f : 0.0f);
+		if (e->blend_enabled) {
 			e->blended = 1;                 /* the program has blended already */
 			glDisable(GL_BLEND);
 		}
 		for (GLuint i = 0; i < 3; i++) {
-			glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
+			enabled[i] = (e->attrib_enabled_mask >> i) & 1u;
 			if (!enabled[i]) {
 				glEnableVertexAttribArray(i);
 			}
@@ -3331,6 +3416,7 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 			e->no_vibrant = !good;                  /* (a library without the extension: Mesa's software one) */
 			e->vibrant_matrix = glGetUniformLocation(e->vibrant, "vertex_matrix");
 			e->vibrant_colours = glGetUniformLocation(e->vibrant, "colours");
+			e->vibrant_sover = glGetUniformLocation(e->vibrant, "source_over");
 		} else if (!vibrant && e->masking == 0) {
 			e->masking = plain_program(masking_fragment, "a colour matrix over premultiplied pixels");
 			e->masking_matrix = glGetUniformLocation(e->masking, "vertex_matrix");
@@ -3343,14 +3429,17 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		census_draw(e, function, vibrant ? CENSUS_VIBRANT : CENSUS_MASKING);
 		program = vibrant ? e->vibrant : e->masking;
 		glUseProgram(program);
-		glUniformMatrix4fv(vibrant ? e->vibrant_matrix : e->masking_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
+		glUniformMatrix4fv(vibrant ? e->vibrant_matrix : e->masking_matrix, 1, 0, e->matrix_valid ? e->matrix_buf : identity);
 		glUniform4fv(vibrant ? e->vibrant_colours : e->masking_colours, 5, function_values[function]);
-		if (vibrant && glIsEnabled(GL_BLEND)) {
-			e->blended = 1;                 /* the program has blended already */
-			glDisable(GL_BLEND);
+		if (vibrant) {
+			glUniform1f(e->vibrant_sover, e->blend_enabled ? 1.0f : 0.0f);
+			if (e->blend_enabled) {
+				e->blended = 1;                 /* the program has blended already */
+				glDisable(GL_BLEND);
+			}
 		}
 		for (GLuint i = 0; i < 3; i++) {
-			glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
+			enabled[i] = (e->attrib_enabled_mask >> i) & 1u;
 			if (!enabled[i]) {
 				glEnableVertexAttribArray(i);
 			}
@@ -3373,10 +3462,10 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		}
 		census_draw(e, function, CENSUS_BLUR4);
 		glUseProgram(e->blur4);
-		glUniformMatrix4fv(e->blur4_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
+		glUniformMatrix4fv(e->blur4_matrix, 1, 0, e->matrix_valid ? e->matrix_buf : identity);
 		glUniform2fv(e->blur4_places, 4, function_values[function]);
 		for (GLuint i = 0; i < 3; i++) {
-			glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
+			enabled[i] = (e->attrib_enabled_mask >> i) & 1u;
 			if (!enabled[i]) {
 				glEnableVertexAttribArray(i);
 			}
@@ -3391,10 +3480,10 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		}
 		census_draw(e, function, CENSUS_BOX);
 		glUseProgram(e->box);
-		glUniformMatrix4fv(e->box_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
+		glUniformMatrix4fv(e->box_matrix, 1, 0, e->matrix_valid ? e->matrix_buf : identity);
 		glUniform2fv(e->box_places, 4, function_values[function]);
 		for (GLuint i = 0; i < 3; i++) {
-			glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
+			enabled[i] = (e->attrib_enabled_mask >> i) & 1u;
 			if (!enabled[i]) {
 				glEnableVertexAttribArray(i);
 			}
@@ -3402,9 +3491,14 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		return true;
 	}
 	if (e->bound[0] != 0 && e->bound[1] != 0) {
-		glActiveTexture(GL_TEXTURE0 + 1);
-		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &rows);
-		glActiveTexture(GL_TEXTURE0 + e->unit);
+		GLuint t1 = e->bound[1];
+		if (t1 < IMAGE_INDEX_MAX && e->tex_h[t1] != 0) {
+			rows = e->tex_h[t1];
+		} else {
+			glActiveTexture(GL_TEXTURE0 + 1);
+			glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &rows);
+			glActiveTexture(GL_TEXTURE0 + e->unit);
+		}
 	}
 	if (rows == 1) {
 		if (e->lookup == 0) {
@@ -3424,12 +3518,12 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 	}
 	census_draw(e, function, rows == 1 ? CENSUS_TABLE : CENSUS_PLAIN);
 	glUseProgram(program);
-	glUniformMatrix4fv(program == e->plain ? e->plain_matrix : e->lookup_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
+	glUniformMatrix4fv(program == e->plain ? e->plain_matrix : e->lookup_matrix, 1, 0, e->matrix_valid ? e->matrix_buf : identity);
 	if (program == e->plain) {
 		glUniform1f(e->plain_textured, e->bound[0] != 0 ? 1 : 0);
 	}
 	for (GLuint i = 0; i < 3; i++) {
-		glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled[i]);
+		enabled[i] = (e->attrib_enabled_mask >> i) & 1u;
 		if (!enabled[i]) {
 			glEnableVertexAttribArray(i);
 		}
@@ -3485,8 +3579,10 @@ my_glUseProgram(void *context, GLuint program)
 	if (eagl_tracing) {
 		eagl_trace("glUseProgram(%u)\n", program);
 	}
-	e->program = program;
-	glUseProgram(program);
+	if (e->program != program) {
+		e->program = program;
+		glUseProgram(program);
+	}
 	EAGL_LEAVE(e, 0x12c8);
 }
 
@@ -3494,14 +3590,218 @@ static void
 my_glActiveTexture(void *context, GLenum unit)
 {
 	struct eagl *e = context;
+	unsigned idx = unit - 0x84c0;
 
 	EAGL_ENTER(e, 0xab8);
 	if (eagl_tracing) {
 		eagl_trace("glActiveTexture(%#x)\n", unit);
 	}
-	e->unit = unit - 0x84c0;
-	glActiveTexture(unit);
+	if (e->unit != idx) {
+		e->unit = idx;
+		glActiveTexture(unit);
+	}
 	EAGL_LEAVE(e, 0xab8);
+}
+
+static void
+my_glEnable(void *context, GLenum cap)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x248);
+	if (eagl_tracing) {
+		eagl_trace("glEnable(%#x)\n", cap);
+	}
+	if (cap == GL_BLEND) {
+		if (!e->blend_enabled) {
+			e->blend_enabled = true;
+			glEnable(cap);
+		}
+	} else if (cap == GL_SCISSOR_TEST) {
+		if (!e->scissor_enabled) {
+			e->scissor_enabled = true;
+			glEnable(cap);
+		}
+	} else {
+		glEnable(cap);
+	}
+	EAGL_LEAVE(e, 0x248);
+}
+
+static void
+my_glDisable(void *context, GLenum cap)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x200);
+	if (eagl_tracing) {
+		eagl_trace("glDisable(%#x)\n", cap);
+	}
+	if (cap == GL_BLEND) {
+		if (e->blend_enabled) {
+			e->blend_enabled = false;
+			glDisable(cap);
+		}
+	} else if (cap == GL_SCISSOR_TEST) {
+		if (e->scissor_enabled) {
+			e->scissor_enabled = false;
+			glDisable(cap);
+		}
+	} else {
+		glDisable(cap);
+	}
+	EAGL_LEAVE(e, 0x200);
+}
+
+static void
+my_glScissor(void *context, GLint x, GLint y, GLsizei width, GLsizei height)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x7e0);
+	if (eagl_tracing) {
+		eagl_trace("glScissor(%d, %d, %d, %d)\n", x, y, width, height);
+	}
+	if (e->scissor_box[0] != x || e->scissor_box[1] != y || e->scissor_box[2] != width || e->scissor_box[3] != height) {
+		e->scissor_box[0] = x;
+		e->scissor_box[1] = y;
+		e->scissor_box[2] = width;
+		e->scissor_box[3] = height;
+		glScissor(x, y, width, height);
+	}
+	EAGL_LEAVE(e, 0x7e0);
+}
+
+static void
+my_glViewport(void *context, GLint x, GLint y, GLsizei width, GLsizei height)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0xa80);
+	if (eagl_tracing) {
+		eagl_trace("glViewport(%d, %d, %d, %d)\n", x, y, width, height);
+	}
+	if (e->viewport[0] != x || e->viewport[1] != y || e->viewport[2] != width || e->viewport[3] != height) {
+		e->viewport[0] = x;
+		e->viewport[1] = y;
+		e->viewport[2] = width;
+		e->viewport[3] = height;
+		glViewport(x, y, width, height);
+	}
+	EAGL_LEAVE(e, 0xa80);
+}
+
+static void
+my_glClearColor(void *context, GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x68);
+	if (eagl_tracing) {
+		eagl_trace("glClearColor(%g, %g, %g, %g)\n", (double)red, (double)green, (double)blue, (double)alpha);
+	}
+	if (e->clear_color[0] != red || e->clear_color[1] != green || e->clear_color[2] != blue || e->clear_color[3] != alpha) {
+		e->clear_color[0] = red;
+		e->clear_color[1] = green;
+		e->clear_color[2] = blue;
+		e->clear_color[3] = alpha;
+		glClearColor(red, green, blue, alpha);
+	}
+	EAGL_LEAVE(e, 0x68);
+}
+
+static void
+my_glBlendFunc(void *context, GLenum sfactor, GLenum dfactor)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x40);
+	if (eagl_tracing) {
+		eagl_trace("glBlendFunc(%#x, %#x)\n", sfactor, dfactor);
+	}
+	if (e->blend_src_rgb != sfactor || e->blend_dst_rgb != dfactor || e->blend_src_a != sfactor || e->blend_dst_a != dfactor) {
+		e->blend_src_rgb = e->blend_src_a = sfactor;
+		e->blend_dst_rgb = e->blend_dst_a = dfactor;
+		glBlendFunc(sfactor, dfactor);
+	}
+	EAGL_LEAVE(e, 0x40);
+}
+
+static void
+my_glBlendFuncSeparate(void *context, GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0xa88);
+	if (eagl_tracing) {
+		eagl_trace("glBlendFuncSeparate(%#x, %#x, %#x, %#x)\n", sfactorRGB, dfactorRGB, sfactorAlpha, dfactorAlpha);
+	}
+	if (e->blend_src_rgb != sfactorRGB || e->blend_dst_rgb != dfactorRGB ||
+	    e->blend_src_a != sfactorAlpha || e->blend_dst_a != dfactorAlpha) {
+		e->blend_src_rgb = sfactorRGB;
+		e->blend_dst_rgb = dfactorRGB;
+		e->blend_src_a = sfactorAlpha;
+		e->blend_dst_a = dfactorAlpha;
+		glBlendFuncSeparate(sfactorRGB, dfactorRGB, sfactorAlpha, dfactorAlpha);
+	}
+	EAGL_LEAVE(e, 0xa88);
+}
+
+static void
+my_glEnableVertexAttribArray(void *context, GLuint index)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x1008);
+	if (eagl_tracing) {
+		eagl_trace("glEnableVertexAttribArray(%u)\n", index);
+	}
+	if (index < 32) {
+		uint32_t bit = 1u << index;
+		if (!(e->attrib_enabled_mask & bit)) {
+			e->attrib_enabled_mask |= bit;
+			glEnableVertexAttribArray(index);
+		}
+	} else {
+		glEnableVertexAttribArray(index);
+	}
+	EAGL_LEAVE(e, 0x1008);
+}
+
+static void
+my_glDisableVertexAttribArray(void *context, GLuint index)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x1010);
+	if (eagl_tracing) {
+		eagl_trace("glDisableVertexAttribArray(%u)\n", index);
+	}
+	if (index < 32) {
+		uint32_t bit = 1u << index;
+		if (e->attrib_enabled_mask & bit) {
+			e->attrib_enabled_mask &= ~bit;
+			glDisableVertexAttribArray(index);
+		}
+	} else {
+		glDisableVertexAttribArray(index);
+	}
+	EAGL_LEAVE(e, 0x1010);
+}
+
+static GLenum
+my_glGetError(void *context)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x338);
+	if (!check_errors && !eagl_tracing) {
+		EAGL_LEAVE(e, 0x338);
+		return 0;
+	}
+	GLenum err = glGetError();
+	EAGL_LEAVE(e, 0x338);
+	return err;
 }
 
 static void
@@ -3515,6 +3815,10 @@ my_glUniformMatrix4fv(void *context, GLint location, GLsizei count, GLboolean tr
 		eagl_trace_floats(value, 16);
 	}
 	e->matrix = value;
+	if (value != NULL && count >= 1) {
+		memcpy(e->matrix_buf, value, sizeof(e->matrix_buf));
+		e->matrix_valid = true;
+	}
 	glUniformMatrix4fv(location, count, transpose, value);
 	EAGL_LEAVE(e, 0x1368);
 }
@@ -3656,18 +3960,36 @@ my_glFlush(void *context)
 	EAGL_LEAVE(e, 0x2d8);
 }
 
-/* APPLE_fence: wait for one object to be done with. Everything is done with after glFinish. */
+/* APPLE_fence: wait for one object to be done with. Mali's FIFO is in-order, so GPU-only textures need no CPU stall. */
 static void
 my_glFinishObjectAPPLE(void *context, GLenum object, GLint name)
 {
 	struct eagl *e = context;
 
-	(void)object;
-	(void)name;
 	EAGL_ENTER(e, 0xeb8);
 	clear_now(e);
-	glFinish();
-	frame_end(e, true);
+	if (object == GL_TEXTURE && name > 0) {
+		struct image *img = image_of(e, (GLuint)name);
+		if (img != NULL && img->target && img->drawn) {
+			if (img->mirror != 0) {
+				target_to_surface(e, img);
+				glFlush();
+				herodrm_flush();
+				hakios_gl_surface_written(e->gl, IOSurfaceGetID(img->surface));
+			} else if (img->shared) {
+				glFlush();
+				herodrm_flush();
+				hakios_gl_surface_written(e->gl, IOSurfaceGetID(img->surface));
+			} else {
+				glFlush();
+				target_to_surface(e, img);
+			}
+			EAGL_LEAVE(e, 0xeb8);
+			return;
+		}
+	}
+	glFlush();
+	herodrm_flush();
 	EAGL_LEAVE(e, 0xeb8);
 }
 
@@ -4314,6 +4636,10 @@ my_initWithAPI(id self, SEL selector, unsigned long api, id properties)
 	current = e;
 	e->object = self;
 	e->api = api;
+	e->viewport[2] = e->viewport[3] = 16;
+	e->scissor_box[2] = e->scissor_box[3] = 16;
+	e->blend_src_rgb = e->blend_src_a = GL_ONE;
+	e->blend_dst_rgb = e->blend_dst_a = 0;
 	e->table[0] = e;
 	eagl_fill_table(e->table);
 	contexts[place] = e;
@@ -4536,31 +4862,27 @@ my_attachImage(id self, SEL selector, unsigned long target, IOSurfaceRef surface
 		 * image->mirror instead of hashing + copying 11.3 MB of uncached Write-Combining
 		 * display memory with the CPU (~420 ms/surface -> ~1.5 ms on wake and boot).
 		 */
-		GLint read = 0, draw = 0;
-		GLboolean scissored = glIsEnabled(GL_SCISSOR_TEST);
+		bool scissored = e->scissor_enabled;
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_BGRA, image->width, image->height, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
-		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
-		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
-		if (e->reader == 0) {
-			glGenFramebuffers(1, &e->reader);
+		if (image->read_fbo == 0) {
+			glGenFramebuffers(1, &image->read_fbo);
 		}
-		if (e->writer == 0) {
-			glGenFramebuffers(1, &e->writer);
+		if (image->write_fbo == 0) {
+			glGenFramebuffers(1, &image->write_fbo);
 		}
 		if (scissored) {
 			glDisable(GL_SCISSOR_TEST);
 		}
-		glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, image->write_fbo);
 		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->mirror, 0);
-		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, image->read_fbo);
 		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
 		glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
 		    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 		if (scissored) {
 			glEnable(GL_SCISSOR_TEST);
 		}
-		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
-		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+		glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
 		image->seed = IOSurfaceGetSeed(surface);
 	} else if (!surface_shared(e, image)) {
 		if (image->wrapped) {
