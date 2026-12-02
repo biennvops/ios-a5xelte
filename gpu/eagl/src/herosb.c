@@ -443,7 +443,9 @@ my_poster_portal_prov(id self, SEL cmd, long variant)
 static id
 make_portal_effect_view(long variant, long style, unsigned long opts)
 {
-   if (!g_poster_vc)
+   /* Only portal variant 0 (Lock Screen): portalSourceProviderForVariant:1 can create a
+    * self-referential CAPortalLayer cycle when Home Screen blurs itself (e.g. launching Settings). */
+   if (variant != 0 || !g_poster_vc)
       return nil;
    Class pcls = objc_getClass("PBUIPortalReplicaEffectView");
    if (!pcls)
