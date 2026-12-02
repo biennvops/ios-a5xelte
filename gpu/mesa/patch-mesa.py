@@ -109,6 +109,15 @@ edit('src/gallium/frontends/osmesa/osmesa.c',
      '#include "state_tracker/st_context.h"\n',
      '#include "state_tracker/st_context.h"\n#include "main/glthread.h"\n')
 edit('src/gallium/frontends/osmesa/osmesa.c',
+     "      global_fscreen->get_egl_image = NULL;\n",
+     "      global_fscreen->get_egl_image = NULL;\n"
+     "      global_fscreen->set_background_context = osmesa_set_background_context;\n")
+edit('src/gallium/frontends/osmesa/osmesa.c',
+     "static void\ncreate_st_manager(void)\n",
+     "static void\nosmesa_set_background_context(struct st_context *st, struct util_queue_monitoring *q)\n"
+     "{ (void)st; (void)q; }\n\n"
+     "static void\ncreate_st_manager(void)\n")
+edit('src/gallium/frontends/osmesa/osmesa.c',
      "   osmesa->st->frontend_context = osmesa;\n",
      "   osmesa->st->frontend_context = osmesa;\n"
      "   { const char *gt = getenv(\"HERO_GLTHREAD\");\n"
