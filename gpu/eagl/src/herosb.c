@@ -443,10 +443,16 @@ my_poster_portal_prov(id self, SEL cmd, long variant)
 static id
 make_portal_effect_view(long variant, long style, unsigned long opts)
 {
-   /* Only portal variant 0 (Lock Screen): portalSourceProviderForVariant:1 can create a
-    * self-referential CAPortalLayer cycle when Home Screen blurs itself (e.g. launching Settings). */
-   if (variant != 0 || !g_poster_vc)
+   /* Portal variant 0 (Lock Screen) always; for variant 1 (Home Screen), only portal
+    * CoverSheet's panel backdrop (style <= 2 && opts != 0). Portaling var=1 with
+    * style > 2 or opts == 0 (e.g. app launch zoom style=14 opts=0) creates a
+    * self-referential CAPortalLayer cycle inside CALayerGetSuperlayer. */
+   if (!g_poster_vc || (variant != 0 && (style > 2 || opts == 0))) {
+      static unsigned skipped_logged;
+      if (skipped_logged++ < 12)
+         herodrm_log("herosb: skipped portal fakeBlur (var=%ld style=%ld opts=%#lx pvc=%d)", variant, style, opts, g_poster_vc != nil);
       return nil;
+   }
    Class pcls = objc_getClass("PBUIPortalReplicaEffectView");
    if (!pcls)
       return nil;

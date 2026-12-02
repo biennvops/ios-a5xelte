@@ -1059,10 +1059,10 @@ drmIoctl(int fd, unsigned long request, void *arg)
             bo->evictable = true;
             evictable_bytes += bo->size;
          }
-         if (evictable_bytes > (256u * 1024u * 1024u)) {
-            purge_evictable(192u * 1024u * 1024u, true);
-            if (evictable_bytes > (320u * 1024u * 1024u))
-               purge_evictable(192u * 1024u * 1024u, false);
+         if (evictable_bytes > (128u * 1024u * 1024u)) {
+            purge_evictable(96u * 1024u * 1024u, true);
+            if (evictable_bytes > (160u * 1024u * 1024u))
+               purge_evictable(96u * 1024u * 1024u, false);
          }
          m->retained = bo->purged ? 0 : 1;
       } else {

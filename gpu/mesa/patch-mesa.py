@@ -123,9 +123,9 @@ edit('src/gallium/frontends/osmesa/osmesa.c',
      "   { const char *gt = getenv(\"HERO_GLTHREAD\");\n"
      "     if (gt && gt[0] == '1') _mesa_glthread_init(osmesa->st->ctx); }\n")
 
-# Panfrost BO cache tuning: scan past busy BOs in dontwait fetch instead of bailing on
-# the first busy entry (prevents allocating fresh 11 MB wired BOs when another in the bucket
-# is idle), and keep cached BOs for 30 s instead of 2 s (eliminates 530 MB/470 ms FBO thrash).
+# Panfrost BO cache tuning: scan past busy BOs in dontwait fetch, round medium BOs to
+# cache-friendly sizes for higher hit rate across animated FBOs, and cap LRU at 256 BOs / 10 s
+# (prevents both 530 MB FBO thrash and MAX_BOS=4096 handle exhaustion).
 edit('src/gallium/drivers/panfrost/pan_bo.c',
      "      if (!panfrost_bo_wait(entry, dontwait ? 0 : INT64_MAX, true))\n"
      "         break;\n",
@@ -135,10 +135,43 @@ edit('src/gallium/drivers/panfrost/pan_bo.c',
      "         break;\n"
      "      }\n")
 edit('src/gallium/drivers/panfrost/pan_bo.c',
+     "   list_for_each_entry_safe(struct panfrost_bo, entry, &dev->bo_cache.lru,\n"
+     "                            lru_link) {\n"
+     "      /* We want all entries that have been used more than 1 sec\n"
+     "       * ago to be dropped, others can be kept.\n"
+     "       * Note the <= 2 check and not <= 1. It's here to account for\n"
+     "       * the fact that we're only testing ->tv_sec, not ->tv_nsec.\n"
+     "       * That means we might keep entries that are between 1 and 2\n"
+     "       * seconds old, but we don't really care, as long as unused BOs\n"
+     "       * are dropped at some point.\n"
+     "       */\n"
      "      if (time.tv_sec - entry->last_used <= 2)\n"
-     "         break;\n",
-     "      if (time.tv_sec - entry->last_used <= 30)\n"
-     "         break;\n")
+     "         break;\n"
+     "\n"
+     "      list_del(&entry->bucket_link);\n"
+     "      list_del(&entry->lru_link);\n"
+     "      panfrost_bo_free(entry);\n"
+     "   }\n",
+     "   unsigned kept = 0;\n"
+     "   list_for_each_entry_safe_rev(struct panfrost_bo, entry, &dev->bo_cache.lru,\n"
+     "                                lru_link) {\n"
+     "      if (++kept <= 256 && time.tv_sec - entry->last_used <= 10)\n"
+     "         continue;\n"
+     "      list_del(&entry->bucket_link);\n"
+     "      list_del(&entry->lru_link);\n"
+     "      panfrost_bo_free(entry);\n"
+     "   }\n")
+edit('src/gallium/drivers/panfrost/pan_bo.c',
+     "   /* To maximize BO cache usage, don't allocate tiny BOs */\n"
+     "   size = ALIGN_POT(size, 4096);\n",
+     "   /* To maximize BO cache usage, don't allocate tiny BOs */\n"
+     "   size = ALIGN_POT(size, 4096);\n"
+     "   if (!(flags & (PAN_BO_SHARED | PAN_BO_GROWABLE))) {\n"
+     "      if (size <= 262144)\n"
+     "         size = util_next_power_of_two(size);\n"
+     "      else if (size <= 4194304)\n"
+     "         size = ALIGN_POT(size, 262144);\n"
+     "   }\n")
 
 # The OSMesaSweet* entry points the EAGL shim uses (GPU blit into IOSurfaces).
 osmesa_c = mesa / 'src/gallium/frontends/osmesa/osmesa.c'
