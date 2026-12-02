@@ -1352,14 +1352,12 @@ frame_end(struct eagl *e, bool finished)
 	}
 	if ((blitted != 0 || (in_place != 0 && !finished)) && wait_for_frames) {
 		glFinish();             /* the display's driver reads the surface as soon as it is told of it */
-	} else if (in_place != 0 && !finished && sync_frames) {
+	} else if (in_place != 0 && !finished && (sync_frames || getenv("HERO_GLTHREAD") != NULL)) {
 		/*
 		 * The display's driver waits for the last submission that named the surface -- and Mesa's
-		 * freedreno may still hold a batch back after glFlush, to merge it with the next (submit
-		 * merging, for small submissions). A fence that is asked to flush and waited for not at all
-		 * sends everything held back to the kernel now; the GPU is not waited for. (Taken once for
-		 * the cause of frames with parts missing; that was drawing into the surface itself, see
-		 * blit_targets.)
+		 * freedreno (or mesa_glthread) may still hold commands back after glFlush. A fence that is
+		 * asked to flush and waited for not at all drains glthread and sends everything to the
+		 * kernel before SwapEnd snapshots herolte_gpu_tail_seq(); the GPU itself is not waited for.
 		 */
 		GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 
@@ -1571,13 +1569,9 @@ my_glBindTexture(void *context, GLenum target, GLuint texture)
 	if (eagl_tracing) {
 		eagl_trace("glBindTexture(%#x, %u)\n", target, texture);
 	}
+	glBindTexture(target, texture);
 	if (target == GL_TEXTURE_2D && e->unit < 8) {
-		if (e->bound[e->unit] != texture) {
-			e->bound[e->unit] = texture;
-			glBindTexture(target, texture);
-		}
-	} else {
-		glBindTexture(target, texture);
+		e->bound[e->unit] = texture;
 	}
 	if (texture != 0 && e->image_count != 0 && (image = image_of(e, texture)) != NULL) {
 		if (image->shared) {
@@ -3579,10 +3573,8 @@ my_glUseProgram(void *context, GLuint program)
 	if (eagl_tracing) {
 		eagl_trace("glUseProgram(%u)\n", program);
 	}
-	if (e->program != program) {
-		e->program = program;
-		glUseProgram(program);
-	}
+	e->program = program;
+	glUseProgram(program);
 	EAGL_LEAVE(e, 0x12c8);
 }
 
@@ -3590,16 +3582,13 @@ static void
 my_glActiveTexture(void *context, GLenum unit)
 {
 	struct eagl *e = context;
-	unsigned idx = unit - 0x84c0;
 
 	EAGL_ENTER(e, 0xab8);
 	if (eagl_tracing) {
 		eagl_trace("glActiveTexture(%#x)\n", unit);
 	}
-	if (e->unit != idx) {
-		e->unit = idx;
-		glActiveTexture(unit);
-	}
+	e->unit = unit - 0x84c0;
+	glActiveTexture(unit);
 	EAGL_LEAVE(e, 0xab8);
 }
 
@@ -3613,18 +3602,11 @@ my_glEnable(void *context, GLenum cap)
 		eagl_trace("glEnable(%#x)\n", cap);
 	}
 	if (cap == GL_BLEND) {
-		if (!e->blend_enabled) {
-			e->blend_enabled = true;
-			glEnable(cap);
-		}
+		e->blend_enabled = true;
 	} else if (cap == GL_SCISSOR_TEST) {
-		if (!e->scissor_enabled) {
-			e->scissor_enabled = true;
-			glEnable(cap);
-		}
-	} else {
-		glEnable(cap);
+		e->scissor_enabled = true;
 	}
+	glEnable(cap);
 	EAGL_LEAVE(e, 0x248);
 }
 
@@ -3638,18 +3620,11 @@ my_glDisable(void *context, GLenum cap)
 		eagl_trace("glDisable(%#x)\n", cap);
 	}
 	if (cap == GL_BLEND) {
-		if (e->blend_enabled) {
-			e->blend_enabled = false;
-			glDisable(cap);
-		}
+		e->blend_enabled = false;
 	} else if (cap == GL_SCISSOR_TEST) {
-		if (e->scissor_enabled) {
-			e->scissor_enabled = false;
-			glDisable(cap);
-		}
-	} else {
-		glDisable(cap);
+		e->scissor_enabled = false;
 	}
+	glDisable(cap);
 	EAGL_LEAVE(e, 0x200);
 }
 
@@ -3662,13 +3637,11 @@ my_glScissor(void *context, GLint x, GLint y, GLsizei width, GLsizei height)
 	if (eagl_tracing) {
 		eagl_trace("glScissor(%d, %d, %d, %d)\n", x, y, width, height);
 	}
-	if (e->scissor_box[0] != x || e->scissor_box[1] != y || e->scissor_box[2] != width || e->scissor_box[3] != height) {
-		e->scissor_box[0] = x;
-		e->scissor_box[1] = y;
-		e->scissor_box[2] = width;
-		e->scissor_box[3] = height;
-		glScissor(x, y, width, height);
-	}
+	e->scissor_box[0] = x;
+	e->scissor_box[1] = y;
+	e->scissor_box[2] = width;
+	e->scissor_box[3] = height;
+	glScissor(x, y, width, height);
 	EAGL_LEAVE(e, 0x7e0);
 }
 
@@ -3681,13 +3654,11 @@ my_glViewport(void *context, GLint x, GLint y, GLsizei width, GLsizei height)
 	if (eagl_tracing) {
 		eagl_trace("glViewport(%d, %d, %d, %d)\n", x, y, width, height);
 	}
-	if (e->viewport[0] != x || e->viewport[1] != y || e->viewport[2] != width || e->viewport[3] != height) {
-		e->viewport[0] = x;
-		e->viewport[1] = y;
-		e->viewport[2] = width;
-		e->viewport[3] = height;
-		glViewport(x, y, width, height);
-	}
+	e->viewport[0] = x;
+	e->viewport[1] = y;
+	e->viewport[2] = width;
+	e->viewport[3] = height;
+	glViewport(x, y, width, height);
 	EAGL_LEAVE(e, 0xa80);
 }
 
@@ -3700,13 +3671,11 @@ my_glClearColor(void *context, GLfloat red, GLfloat green, GLfloat blue, GLfloat
 	if (eagl_tracing) {
 		eagl_trace("glClearColor(%g, %g, %g, %g)\n", (double)red, (double)green, (double)blue, (double)alpha);
 	}
-	if (e->clear_color[0] != red || e->clear_color[1] != green || e->clear_color[2] != blue || e->clear_color[3] != alpha) {
-		e->clear_color[0] = red;
-		e->clear_color[1] = green;
-		e->clear_color[2] = blue;
-		e->clear_color[3] = alpha;
-		glClearColor(red, green, blue, alpha);
-	}
+	e->clear_color[0] = red;
+	e->clear_color[1] = green;
+	e->clear_color[2] = blue;
+	e->clear_color[3] = alpha;
+	glClearColor(red, green, blue, alpha);
 	EAGL_LEAVE(e, 0x68);
 }
 
@@ -3719,11 +3688,9 @@ my_glBlendFunc(void *context, GLenum sfactor, GLenum dfactor)
 	if (eagl_tracing) {
 		eagl_trace("glBlendFunc(%#x, %#x)\n", sfactor, dfactor);
 	}
-	if (e->blend_src_rgb != sfactor || e->blend_dst_rgb != dfactor || e->blend_src_a != sfactor || e->blend_dst_a != dfactor) {
-		e->blend_src_rgb = e->blend_src_a = sfactor;
-		e->blend_dst_rgb = e->blend_dst_a = dfactor;
-		glBlendFunc(sfactor, dfactor);
-	}
+	e->blend_src_rgb = e->blend_src_a = sfactor;
+	e->blend_dst_rgb = e->blend_dst_a = dfactor;
+	glBlendFunc(sfactor, dfactor);
 	EAGL_LEAVE(e, 0x40);
 }
 
@@ -3736,14 +3703,11 @@ my_glBlendFuncSeparate(void *context, GLenum sfactorRGB, GLenum dfactorRGB, GLen
 	if (eagl_tracing) {
 		eagl_trace("glBlendFuncSeparate(%#x, %#x, %#x, %#x)\n", sfactorRGB, dfactorRGB, sfactorAlpha, dfactorAlpha);
 	}
-	if (e->blend_src_rgb != sfactorRGB || e->blend_dst_rgb != dfactorRGB ||
-	    e->blend_src_a != sfactorAlpha || e->blend_dst_a != dfactorAlpha) {
-		e->blend_src_rgb = sfactorRGB;
-		e->blend_dst_rgb = dfactorRGB;
-		e->blend_src_a = sfactorAlpha;
-		e->blend_dst_a = dfactorAlpha;
-		glBlendFuncSeparate(sfactorRGB, dfactorRGB, sfactorAlpha, dfactorAlpha);
-	}
+	e->blend_src_rgb = sfactorRGB;
+	e->blend_dst_rgb = dfactorRGB;
+	e->blend_src_a = sfactorAlpha;
+	e->blend_dst_a = dfactorAlpha;
+	glBlendFuncSeparate(sfactorRGB, dfactorRGB, sfactorAlpha, dfactorAlpha);
 	EAGL_LEAVE(e, 0xa88);
 }
 
@@ -3757,14 +3721,9 @@ my_glEnableVertexAttribArray(void *context, GLuint index)
 		eagl_trace("glEnableVertexAttribArray(%u)\n", index);
 	}
 	if (index < 32) {
-		uint32_t bit = 1u << index;
-		if (!(e->attrib_enabled_mask & bit)) {
-			e->attrib_enabled_mask |= bit;
-			glEnableVertexAttribArray(index);
-		}
-	} else {
-		glEnableVertexAttribArray(index);
+		e->attrib_enabled_mask |= (1u << index);
 	}
+	glEnableVertexAttribArray(index);
 	EAGL_LEAVE(e, 0x1008);
 }
 
@@ -3778,14 +3737,9 @@ my_glDisableVertexAttribArray(void *context, GLuint index)
 		eagl_trace("glDisableVertexAttribArray(%u)\n", index);
 	}
 	if (index < 32) {
-		uint32_t bit = 1u << index;
-		if (e->attrib_enabled_mask & bit) {
-			e->attrib_enabled_mask &= ~bit;
-			glDisableVertexAttribArray(index);
-		}
-	} else {
-		glDisableVertexAttribArray(index);
+		e->attrib_enabled_mask &= ~(1u << index);
 	}
+	glDisableVertexAttribArray(index);
 	EAGL_LEAVE(e, 0x1010);
 }
 
@@ -3960,36 +3914,18 @@ my_glFlush(void *context)
 	EAGL_LEAVE(e, 0x2d8);
 }
 
-/* APPLE_fence: wait for one object to be done with. Mali's FIFO is in-order, so GPU-only textures need no CPU stall. */
+/* APPLE_fence: wait for one object to be done with. Everything is done with after glFinish. */
 static void
 my_glFinishObjectAPPLE(void *context, GLenum object, GLint name)
 {
 	struct eagl *e = context;
 
+	(void)object;
+	(void)name;
 	EAGL_ENTER(e, 0xeb8);
 	clear_now(e);
-	if (object == GL_TEXTURE && name > 0) {
-		struct image *img = image_of(e, (GLuint)name);
-		if (img != NULL && img->target && img->drawn) {
-			if (img->mirror != 0) {
-				target_to_surface(e, img);
-				glFlush();
-				herodrm_flush();
-				hakios_gl_surface_written(e->gl, IOSurfaceGetID(img->surface));
-			} else if (img->shared) {
-				glFlush();
-				herodrm_flush();
-				hakios_gl_surface_written(e->gl, IOSurfaceGetID(img->surface));
-			} else {
-				glFlush();
-				target_to_surface(e, img);
-			}
-			EAGL_LEAVE(e, 0xeb8);
-			return;
-		}
-	}
-	glFlush();
-	herodrm_flush();
+	glFinish();
+	frame_end(e, true);
 	EAGL_LEAVE(e, 0xeb8);
 }
 
@@ -4599,6 +4535,9 @@ my_glDeleteProgram(void *context, GLuint name)
 
 	EAGL_ENTER(e, 0x1280);
 	if (glIsProgram(name)) {
+		if (e->program == name) {
+			e->program = 0;
+		}
 		glDeleteProgram(name);
 	} else {
 		glDeleteShader(name);
