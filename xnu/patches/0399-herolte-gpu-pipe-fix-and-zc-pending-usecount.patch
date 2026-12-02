@@ -1,0 +1,320 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index b7e1c40..fab5b12 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -3088,22 +3088,54 @@ hg_run_pair(uint64_t jc0, uint64_t jc1)
+ 	unsigned waited_us = 0;
+ 	const uint32_t done_both = (1u << 0) | (1u << 1);
+ 	const uint32_t fail_any = (1u << 16) | (1u << 17);
+-	while (waited_us < 200000) {
++	bool use_irq = hg_irq_ready();
++	uint64_t tstart = mach_absolute_time();
++	while (hg_us_since(tstart) < 200000ull) {
+ 		jirq = hg_rd(hg_gpu, JOB_IRQ_RAWSTAT);
+ 		if (((jirq & done_both) == done_both) || (jirq & fail_any)) {
+ 			break;
+ 		}
+-		if (waited_us >= 500 && hg_sleep_us >= 10 && hg_sleep_us <= 5000) {
++		if (waited_us < 120u) {
++			delay(1);
++			waited_us++;
++			continue;
++		}
++		mirq = hg_rd(hg_gpu, MMU_IRQ_RAWSTAT);
++		girq = hg_rd(hg_gpu, GPU_IRQ_RAWSTAT);
++		if (mirq || (girq & 0x81u)) {
++			break;
++		}
++		if (use_irq) {
++			uint32_t rem = done_both & ~jirq;
++			assert_wait_timeout((event_t)&hg_irq_event, THREAD_UNINT, 2000, NSEC_PER_USEC);
++			hg_irq_armed = 1;
++			hg_wr(hg_gpu, JOB_IRQ_MASK, rem | fail_any);
++			hg_wr(hg_gpu, MMU_IRQ_MASK, 0xffffffffu);
++			hg_wr(hg_gpu, GPU_IRQ_MASK, 0x81u);
++			__asm__ volatile ("dsb sy" ::: "memory");
++			jirq = hg_rd(hg_gpu, JOB_IRQ_RAWSTAT);
+ 			mirq = hg_rd(hg_gpu, MMU_IRQ_RAWSTAT);
+ 			girq = hg_rd(hg_gpu, GPU_IRQ_RAWSTAT);
+-			if (mirq || (girq & 0x81)) {
+-				break;
++			if (((jirq & done_both) == done_both) || (jirq & fail_any) || mirq || (girq & 0x81u)) {
++				clear_wait(current_thread(), THREAD_AWAKENED);
++			} else {
++				hg_irq_slept++;
++				(void)thread_block(THREAD_CONTINUE_NULL);
++			}
++			hg_irq_armed = 0;
++			hg_wr(hg_gpu, JOB_IRQ_MASK, 0);
++			hg_wr(hg_gpu, MMU_IRQ_MASK, 0);
++			hg_wr(hg_gpu, GPU_IRQ_MASK, 0);
++			if (hg_irq_slept >= 200 && hg_irq_count == 0) {
++				hg_irq_state = -1;
++				use_irq = false;
+ 			}
++		} else if (hg_sleep_us >= 10 && hg_sleep_us <= 5000) {
+ 			hg_usleep(hg_sleep_us);
+ 			waited_us += hg_sleep_us;
+ 		} else {
+-			delay(1);
+-			waited_us += 1;
++			delay(2);
++			waited_us += 2;
+ 		}
+ 	}
+ 	if ((jirq & done_both) != done_both || (jirq & fail_any)) {
+@@ -3188,11 +3220,10 @@ herolte_gpu_pin_little(int cpu)
+ }
+ 
+ /*
+- * (0398) Continuous Mali-T880 dual-slot JS_HEAD_NEXT pipelined feeder.
+- * Keeps JS0 (fragment) loaded up to 2 deep via JS0_HEAD_NEXT so hardware transitions
+- * between consecutive fragment jobs in 0 GPU cycles, while overlapping JS1 (vertex/tiler)
+- * of the next batch in parallel. Preserves strict Panfrost JS1(k) -> JS0(k) and in-order
+- * JS0/JS1 dependencies, handles lazy MMU flushes safely between idle drains, and uses
++ * (0399) Continuous Mali-T880 dual-slot pipelined feeder (1 job/slot: JS0 || JS1).
++ * Overlaps JS0(k) (fragment) with JS1(k+1) (vertex/tiler of next batch) on EVERY batch
++ * without stop-and-wait pauses, keeps 1:1 IRQ-to-slot accounting (eliminates HEAD_NEXT
++ * double-retire BO use-after-free faults), drains idle before lazy MMU flushes, and uses
+  * hybrid 120 us spin + CPU-1 JOB_IRQ wakeup for longer fragment jobs.
+  * Called with hg_mtx held, hg_up_state == 1, hg_as_ok == true.
+  */
+@@ -3201,8 +3232,8 @@ hg_run_pipe_locked(void)
+ {
+ 	uint32_t aff = hg_shader_mask ? hg_shader_mask : hg_rd(hg_gpu, SHADER_PRESENT_LO);
+ 	uint64_t next_q = hg_q_done;
+-	uint64_t slot_seq[2][2] = {{0, 0}, {0, 0}};
+-	uint8_t depth[2] = {0, 0};
++	uint64_t slot_seq[2] = {0, 0};
++	bool active[2] = {false, false};
+ 	uint64_t busy_start = 0;
+ 	uint64_t wait_start = 0;
+ 	uint32_t max_jobs = 64; /* yield hg_mtx periodically so display/power paths stay snappy */
+@@ -3214,10 +3245,10 @@ hg_run_pipe_locked(void)
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 
+ 	for (;;) {
+-		/* 1. Feed ready jobs into JS0 (up to 2 deep via HEAD_NEXT) and JS1 (1 deep). */
++		/* 1. Feed ready jobs into JS0 (1 deep) and JS1 (1 deep) for continuous JS0 || JS1 overlap. */
+ 		uint64_t tail = __atomic_load_n(&hg_q_tail, __ATOMIC_ACQUIRE);
+ 		bool mmu_dirty = __atomic_load_n(&hg_mmu_dirty, __ATOMIC_ACQUIRE) != 0;
+-		if (mmu_dirty && depth[0] == 0 && depth[1] == 0) {
++		if (mmu_dirty && !active[0] && !active[1]) {
+ 			hgu_flush_if_dirty_locked();
+ 			mmu_dirty = false;
+ 		}
+@@ -3230,18 +3261,14 @@ hg_run_pipe_locked(void)
+ 				continue;
+ 			}
+ 			/* Strict dependency: JS0(k) cannot start until any prior JS1 (< k) has completed. */
+-			if (js == 0 && depth[1] > 0 && slot_seq[1][0] < next_q) {
++			if (js == 0 && active[1] && slot_seq[1] < next_q) {
+ 				break;
+ 			}
+-			/* Cap JS1 to 1 in flight (prevents racing on shared tiler heap) and JS0 to 2 (HEAD + HEAD_NEXT). */
+-			uint8_t cap = (js == 0) ? 2u : 1u;
+-			if (depth[js] >= cap) {
++			/* Strict 1 job per hardware slot: zero HEAD_NEXT promotion/retire ambiguity. */
++			if (active[js]) {
+ 				break;
+ 			}
+ 			uint32_t sbase = JS_BASE(js);
+-			if (depth[js] == 1 && (hg_rd(hg_gpu, sbase + 0x60) & 1u) != 0) {
+-				break; /* HEAD_NEXT still occupied */
+-			}
+ 			uint32_t flush_start = (hg_flush_mode >= 1) ? 0 : (3u << 8);
+ 			uint32_t flush_red = (hg_flush_mode >= 3) ? (1u << 14) : 0;
+ 			uint32_t flush_end;
+@@ -3262,16 +3289,17 @@ hg_run_pipe_locked(void)
+ 			hg_wr(hg_gpu, sbase + 0x58, (8u << 16) | flush_start | flush_end | flush_red);
+ 			hg_wr(hg_gpu, sbase + 0x60, 1);
+ 
+-			if (depth[0] == 0 && depth[1] == 0) {
++			if (!active[0] && !active[1]) {
+ 				busy_start = mach_absolute_time();
+ 			}
+-			slot_seq[js][depth[js]++] = next_q;
++			slot_seq[js] = next_q;
++			active[js] = true;
+ 			next_q++;
+ 			wait_start = mach_absolute_time();
+ 		}
+ 
+-		/* Advance hg_q_done if any null jobs skipped ahead while idle. */
+-		if (depth[0] == 0 && depth[1] == 0) {
++		/* Advance hg_q_done if idle (e.g. null jobs skipped or burst done). */
++		if (!active[0] && !active[1]) {
+ 			if (next_q > hg_q_done) {
+ 				lck_mtx_lock(hg_q_mtx);
+ 				hg_q_done = next_q;
+@@ -3288,8 +3316,8 @@ hg_run_pipe_locked(void)
+ 		}
+ 
+ 		/* 2. Wait for ANY active slot to complete (hybrid 120 us spin + CPU-1 JOB_IRQ). */
+-		uint32_t want_done = (depth[0] ? (1u << 0) : 0u) | (depth[1] ? (1u << 1) : 0u);
+-		uint32_t want_fail = (depth[0] ? (1u << 16) : 0u) | (depth[1] ? (1u << 17) : 0u);
++		uint32_t want_done = (active[0] ? (1u << 0) : 0u) | (active[1] ? (1u << 1) : 0u);
++		uint32_t want_fail = (active[0] ? (1u << 16) : 0u) | (active[1] ? (1u << 17) : 0u);
+ 		uint32_t jirq = 0, mirq = 0, girq = 0;
+ 		bool use_irq = hg_irq_ready();
+ 		unsigned spin_us = 0;
+@@ -3350,8 +3378,8 @@ hg_run_pipe_locked(void)
+ 		if ((jirq & want_fail) || mirq || (girq & 0x81u) || !(jirq & want_done)) {
+ 			mirq = hg_rd(hg_gpu, MMU_IRQ_RAWSTAT);
+ 			girq = hg_rd(hg_gpu, GPU_IRQ_RAWSTAT);
+-			printf("HEROLTE GPU: pipe fault jirq=%#x mirq=%#x girq=%#x d=%u/%u st0=%#x st1=%#x\n",
+-			    jirq, mirq, girq, depth[0], depth[1],
++			printf("HEROLTE GPU: pipe fault jirq=%#x mirq=%#x girq=%#x a=%u/%u st0=%#x st1=%#x\n",
++			    jirq, mirq, girq, active[0] ? 1u : 0u, active[1] ? 1u : 0u,
+ 			    hg_rd(hg_gpu, JS_BASE(0) + 0x24), hg_rd(hg_gpu, JS_BASE(1) + 0x24));
+ 			hg_recover("HEROGPU pipe");
+ 			uint64_t dt = busy_start ? hg_us_since(busy_start) : 0;
+@@ -3366,41 +3394,25 @@ hg_run_pipe_locked(void)
+ 			return;
+ 		}
+ 
+-		/* 4. Retire completed slot entries and clear only observed done bits. */
++		/* 4. Retire completed slots (strict 1:1 with JOB_IRQ_RAWSTAT bits). */
+ 		uint32_t clr = jirq & want_done;
+ 		hg_wr(hg_gpu, JOB_IRQ_CLEAR, clr);
+ 		for (unsigned s = 0; s < 2; s++) {
+-			if (!(clr & (1u << s)) || depth[s] == 0) {
+-				continue;
+-			}
+-			if (depth[s] == 2) {
+-				uint32_t st = hg_rd(hg_gpu, JS_BASE(s) + 0x24) & 0xffu;
+-				uint32_t ncmd = hg_rd(hg_gpu, JS_BASE(s) + 0x60) & 1u;
+-				if (st != 0x08u && ncmd == 0) {
+-					/* Both HEAD and HEAD_NEXT completed! */
+-					depth[s] = 0;
+-					done_jobs += 2;
+-				} else {
+-					/* HEAD completed, HEAD_NEXT promoted to HEAD. */
+-					slot_seq[s][0] = slot_seq[s][1];
+-					depth[s] = 1;
+-					done_jobs += 1;
+-				}
+-			} else {
+-				depth[s] = 0;
++			if ((clr & (1u << s)) && active[s]) {
++				active[s] = false;
+ 				done_jobs += 1;
+ 			}
+ 		}
+ 
+ 		uint64_t new_done = next_q;
+ 		for (unsigned s = 0; s < 2; s++) {
+-			if (depth[s] > 0 && slot_seq[s][0] < new_done) {
+-				new_done = slot_seq[s][0];
++			if (active[s] && slot_seq[s] < new_done) {
++				new_done = slot_seq[s];
+ 			}
+ 		}
+ 		uint64_t now = mach_absolute_time();
+ 		uint64_t dt = busy_start ? hg_us_since(busy_start) : 0;
+-		busy_start = (depth[0] || depth[1]) ? now : 0;
++		busy_start = (active[0] || active[1]) ? now : 0;
+ 		wait_start = now;
+ 
+ 		if (new_done > hg_q_done || dt > 0) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index a226ecd..f0738b0 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -250,6 +250,7 @@ public:
+ 	bool          fZcUseTrack;      /* (0398) hold IOSurface useCount on scanning/queued ZC surfaces */
+ 	SweetSurface *fZcScanout;       /* surface currently scanned out by VGR0/G1 (0xb74) */
+ 	SweetSurface *fZcQueued;        /* surface queued in 0x74 waiting for next TE latch */
++	SweetSurface *fZcPending;       /* (0399) surface awaiting GPU + presentThread (zero-window useCount) */
+ 	uint32_t      fZcScanoutPa;
+ 	uint32_t      fZcQueuedPa;
+ #endif
+@@ -821,6 +822,8 @@ AppleCLCD::presentThread(void *arg, __unused wait_result_t wr)
+ 		memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+ 		uint64_t seq = fb->fPendingSeq;
+ 		uint64_t gpu_seq = fb->fPendingGpuSeq;
++		SweetSurface *pending_surf = fb->fZcPending;
++		fb->fZcPending = NULL;
+ 		fb->fDirty = false;
+ 		IOLockUnlock(fb->fLock);
+ 
+@@ -830,6 +833,10 @@ AppleCLCD::presentThread(void *arg, __unused wait_result_t wr)
+ 		bool off_now = fb->fPowerOff;
+ 		IOLockUnlock(fb->fLock);
+ 		if (off_now) {
++			if (pending_surf != NULL) {
++				sweet_surface_use_dec(pending_surf);
++				pending_surf->release();
++			}
+ 			IOLockLock(fb->fLock);
+ 			fb->fShownSeq = seq;
+ 			IOLockWakeup(fb->fLock, &fb->fShownSeq, false);
+@@ -837,6 +844,10 @@ AppleCLCD::presentThread(void *arg, __unused wait_result_t wr)
+ 			continue;
+ 		}
+ 		uint64_t bytes = fb->present(rec);
++		if (pending_surf != NULL) {
++			sweet_surface_use_dec(pending_surf);
++			pending_surf->release();
++		}
+ 		uint64_t ns = 0;
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - before, &ns);
+ 
+@@ -915,6 +926,11 @@ AppleCLCD::zcTrackLocked(SweetSurface *s, uint32_t pa)
+ void
+ AppleCLCD::zcReleaseAllLocked(void)
+ {
++	if (fZcPending != NULL) {
++		sweet_surface_use_dec(fZcPending);
++		fZcPending->release();
++		fZcPending = NULL;
++	}
+ 	if (fZcQueued != NULL) {
+ 		sweet_surface_use_dec(fZcQueued);
+ 		fZcQueued->release();
+@@ -1257,7 +1273,31 @@ AppleCLCD::wakeVsync(void)
+ uint64_t
+ AppleCLCD::swap(const uint8_t *rec)
+ {
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	SweetSurface *ps = NULL, *old_pending = NULL;
++	if (fZcUseTrack && fPresentAsync && (get32(rec, 0x104) & 1u)) {
++		uint32_t id = get32(rec, 0x54);
++		if (id != 0) {
++			ps = sweet_surface_copy(id);
++			if (ps != NULL && (ps->width != fLogicalW || ps->height != fLogicalH)) {
++				ps->release();
++				ps = NULL;
++			}
++		}
++	}
++#endif
+ 	IOLockLock(fLock);
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	if (!fPowerOff) {
++		zcRetireLocked();
++		if (ps != NULL) {
++			sweet_surface_use_inc(ps);
++			old_pending = fZcPending;
++			fZcPending = ps;
++			ps = NULL;
++		}
++	}
++#endif
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	uint64_t seq = fPendingSeq = ++fSwapSeq;
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+@@ -1272,6 +1312,13 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		IOLockWakeup(fLock, &fDirty, false);
+ 	}
+ 	IOLockUnlock(fLock);
++	if (old_pending != NULL) {
++		sweet_surface_use_dec(old_pending);
++		old_pending->release();
++	}
++	if (ps != NULL) {
++		ps->release();
++	}
+ 	if (!async_p && fShow != NULL) {
+ 		fShow->setTimeoutUS(1);
+ 	}
