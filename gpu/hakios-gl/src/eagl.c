@@ -236,6 +236,8 @@ struct image {
 	bool shared;                    /* the texture is the surface's memory: nothing to copy */
 	GLuint mirror;                  /* a texture that is the surface's memory, which the GPU copies the frame into (blit_targets) */
 	GLuint read_fbo, write_fbo;     /* cached FBOs for fast target_to_surface mirror blit */
+	GLint dirty_x0, dirty_y0, dirty_x1, dirty_y1;
+	bool dirty_full;
 	bool wrapped;                   /* the surface is memory of somebody's with a surface made around it */
 	bool alpha_first;               /* its pixels are opacity, blue, green, red in memory: see my_attachImage() */
 	bool deep;                      /* (Galaxy S7 port) a 'b3a8' surface drawn into: see deep_to_bgra() */
@@ -253,6 +255,15 @@ struct image {
 #define IMAGE_MAX       4096
 #define IMAGE_INDEX_MAX 8192
 #define FBO_CACHE_MAX   4096
+#define PROG_U_MAX      512
+
+struct prog_uniform_cache {
+	GLint vmat_loc;         /* 0 unknown, -1 absent, >0 location + 1 */
+	GLint texmat0_loc;      /* 0 unknown, -1 absent, >0 location + 1 */
+	bool vmat_set, texmat0_set;
+	GLfloat vmat[16];
+	GLfloat texmat0[4];
+};
 
 struct eagl {
 	void *table[SLOTS];             /* [0] is the context itself: what every entry gets as its first argument */
@@ -298,6 +309,7 @@ struct eagl {
 	GLfloat clear_color[4];
 	GLenum blend_src_rgb, blend_dst_rgb, blend_src_a, blend_dst_a;
 	uint32_t attrib_enabled_mask;
+	struct prog_uniform_cache prog_u[PROG_U_MAX];
 	GLuint box;                     /* and one that makes a picture eight times smaller */
 	GLint box_matrix, box_places;
 	GLuint blur4;                   /* and for the four samples of a shadow's blur (blur4_fragment) */
@@ -1062,8 +1074,17 @@ target_to_surface(struct eagl *e, struct image *image)
 		if (scissored) {
 			glDisable(GL_SCISSOR_TEST);
 		}
-		glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
-		    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		GLint bx0 = 0, by0 = 0, bx1 = image->width, by1 = image->height;
+		if (!image->dirty_full && image->dirty_x1 > image->dirty_x0 && image->dirty_y1 > image->dirty_y0) {
+			bx0 = image->dirty_x0;
+			by0 = image->dirty_y0;
+			bx1 = image->dirty_x1;
+			by1 = image->dirty_y1;
+		}
+		image->dirty_full = false;
+		image->dirty_x0 = image->dirty_y0 = image->dirty_x1 = image->dirty_y1 = 0;
+		glBlitFramebuffer(bx0, by0, bx1, by1, bx0, image->invert ? image->height - by0 : by0, bx1,
+		    image->invert ? image->height - by1 : by1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 		if (scissored) {
 			glEnable(GL_SCISSOR_TEST);
 		}
@@ -1511,6 +1532,31 @@ drawing(struct eagl *e)
 		}
 	}
 	if (e->framebuffer != 0 && e->colour != 0 && (image = image_of(e, e->colour)) != NULL && image->target) {
+		if (!image->drawn) {
+			image->dirty_full = false;
+			image->dirty_x0 = image->width;
+			image->dirty_y0 = image->height;
+			image->dirty_x1 = 0;
+			image->dirty_y1 = 0;
+		}
+		if (!image->dirty_full) {
+			if (!e->scissor_enabled) {
+				image->dirty_full = true;
+			} else {
+				GLint sx0 = e->scissor_box[0], sy0 = e->scissor_box[1];
+				GLint sx1 = sx0 + e->scissor_box[2], sy1 = sy0 + e->scissor_box[3];
+				if (sx0 < 0) sx0 = 0;
+				if (sy0 < 0) sy0 = 0;
+				if (sx1 > image->width) sx1 = image->width;
+				if (sy1 > image->height) sy1 = image->height;
+				if (sx1 > sx0 && sy1 > sy0) {
+					if (sx0 < image->dirty_x0) image->dirty_x0 = sx0;
+					if (sy0 < image->dirty_y0) image->dirty_y0 = sy0;
+					if (sx1 > image->dirty_x1) image->dirty_x1 = sx1;
+					if (sy1 > image->dirty_y1) image->dirty_y1 = sy1;
+				}
+			}
+		}
 		image->drawn = image->painted = true;
 		if (frame_lines && image->width >= 1000 && image->height >= 2000) {
 			/* the display's picture (a surface of its size): where this frame first draws into it */
@@ -3181,11 +3227,24 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 			say("hakios-gl: a group that holds a vibrant layer is drawn with CoreAnimation's function %u (\"%s\"): %s\n",
 			    function, census_name(function), laid ? "the layer over what is behind it" : "made what it would have been");
 		}
-		if (!laid || !group_uniform(e, "vertex_matrix", matrix)) {
+		bool have_vmat = false;
+		if (laid) {
+			if (e->program < PROG_U_MAX && e->prog_u[e->program].vmat_set) {
+				memcpy(matrix, e->prog_u[e->program].vmat, sizeof(matrix));
+				have_vmat = true;
+			} else if (group_uniform(e, "vertex_matrix", matrix)) {
+				have_vmat = true;
+			}
+		}
+		if (!have_vmat) {
 			group_flatten(e, e->bound[0], from);
 			from = NULL;
 		} else {
-			if (!group_uniform(e, "texmat0", texmat)) {
+			if (e->program < PROG_U_MAX && e->prog_u[e->program].texmat0_set) {
+				memcpy(texmat, e->prog_u[e->program].texmat0, sizeof(texmat));
+			} else if (e->program < PROG_U_MAX && e->prog_u[e->program].texmat0_loc == -1) {
+				texmat[0] = texmat[1] = 1;
+			} else if (!group_uniform(e, "texmat0", texmat)) {
 				texmat[0] = texmat[1] = 1;
 			}
 			colours = from->colours;
@@ -3752,6 +3811,43 @@ my_glGetError(void *context)
 	return err;
 }
 
+static GLint
+my_glGetUniformLocation(void *context, GLuint program, const GLchar *name)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x1390);
+	GLint loc = glGetUniformLocation(program, name);
+	if (program < PROG_U_MAX && name != NULL) {
+		if (strcmp(name, "vertex_matrix") == 0) {
+			e->prog_u[program].vmat_loc = loc >= 0 ? loc + 1 : -1;
+		} else if (strcmp(name, "texmat0") == 0) {
+			e->prog_u[program].texmat0_loc = loc >= 0 ? loc + 1 : -1;
+		}
+	}
+	EAGL_LEAVE(e, 0x1390);
+	return loc;
+}
+
+static void
+my_glUniform4fv(void *context, GLint location, GLsizei count, const GLfloat *value)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x1330);
+	if (eagl_tracing) {
+		eagl_trace("glUniform4fv(%d, %d, %p)\n", location, count, (const void *)value);
+		eagl_trace_floats(value, count * 4);
+	}
+	if (e->program < PROG_U_MAX && count == 1 && value != NULL &&
+	    e->prog_u[e->program].texmat0_loc == location + 1) {
+		memcpy(e->prog_u[e->program].texmat0, value, sizeof(e->prog_u[e->program].texmat0));
+		e->prog_u[e->program].texmat0_set = true;
+	}
+	glUniform4fv(location, count, value);
+	EAGL_LEAVE(e, 0x1330);
+}
+
 static void
 my_glUniformMatrix4fv(void *context, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value)
 {
@@ -3763,6 +3859,11 @@ my_glUniformMatrix4fv(void *context, GLint location, GLsizei count, GLboolean tr
 		eagl_trace_floats(value, 16);
 	}
 	e->matrix = value;
+	if (e->program < PROG_U_MAX && count == 1 && !transpose && value != NULL &&
+	    e->prog_u[e->program].vmat_loc == location + 1) {
+		memcpy(e->prog_u[e->program].vmat, value, sizeof(e->prog_u[e->program].vmat));
+		e->prog_u[e->program].vmat_set = true;
+	}
 	glUniformMatrix4fv(location, count, transpose, value);
 	EAGL_LEAVE(e, 0x1368);
 }
@@ -4520,6 +4621,9 @@ my_glLinkProgram(void *context, GLuint program)
 	char said[1024] = "";
 
 	EAGL_ENTER(e, 0x12c0);
+	if (program < PROG_U_MAX) {
+		memset(&e->prog_u[program], 0, sizeof(e->prog_u[program]));
+	}
 	glLinkProgram(program);
 	glGetProgramiv(program, GL_LINK_STATUS, &good);
 	e->programs++;
@@ -4540,6 +4644,9 @@ my_glDeleteProgram(void *context, GLuint name)
 	if (glIsProgram(name)) {
 		if (e->program == name) {
 			e->program = 0;
+		}
+		if (name < PROG_U_MAX) {
+			memset(&e->prog_u[name], 0, sizeof(e->prog_u[name]));
 		}
 		glDeleteProgram(name);
 	} else {

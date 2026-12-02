@@ -123,6 +123,23 @@ edit('src/gallium/frontends/osmesa/osmesa.c',
      "   { const char *gt = getenv(\"HERO_GLTHREAD\");\n"
      "     if (gt && gt[0] == '1') _mesa_glthread_init(osmesa->st->ctx); }\n")
 
+# Panfrost BO cache tuning: scan past busy BOs in dontwait fetch instead of bailing on
+# the first busy entry (prevents allocating fresh 11 MB wired BOs when another in the bucket
+# is idle), and keep cached BOs for 30 s instead of 2 s (eliminates 530 MB/470 ms FBO thrash).
+edit('src/gallium/drivers/panfrost/pan_bo.c',
+     "      if (!panfrost_bo_wait(entry, dontwait ? 0 : INT64_MAX, true))\n"
+     "         break;\n",
+     "      if (!panfrost_bo_wait(entry, dontwait ? 0 : INT64_MAX, true)) {\n"
+     "         if (dontwait)\n"
+     "            continue;\n"
+     "         break;\n"
+     "      }\n")
+edit('src/gallium/drivers/panfrost/pan_bo.c',
+     "      if (time.tv_sec - entry->last_used <= 2)\n"
+     "         break;\n",
+     "      if (time.tv_sec - entry->last_used <= 30)\n"
+     "         break;\n")
+
 # The OSMesaSweet* entry points the EAGL shim uses (GPU blit into IOSurfaces).
 osmesa_c = mesa / 'src/gallium/frontends/osmesa/osmesa.c'
 osmesa_c.write_text(osmesa_c.read_text() + '\n' + (here / 'osmesa_hero.inc').read_text())
