@@ -418,6 +418,83 @@ static void (*wallpaper_effect_cfg_was)(id, SEL);
 static unsigned wallpaper_effect_fixed;
 #define EFFECT_BLUR_TAG 0x48455231
 
+static id g_poster_vc;
+static void (*poster_set_var_was)(id, SEL, long);
+static id (*poster_portal_prov_was)(id, SEL, long);
+static id (*sb_new_fake_blur_was)(id, SEL, long, long, unsigned long);
+static id (*pb_new_fake_blur_was)(id, SEL, long, long, unsigned long);
+static unsigned portal_blur_made;
+
+static void
+my_poster_set_var(id self, SEL cmd, long variant)
+{
+   g_poster_vc = self;
+   if (poster_set_var_was)
+      poster_set_var_was(self, cmd, variant);
+}
+
+static id
+my_poster_portal_prov(id self, SEL cmd, long variant)
+{
+   g_poster_vc = self;
+   return poster_portal_prov_was ? poster_portal_prov_was(self, cmd, variant) : nil;
+}
+
+static id
+make_portal_effect_view(long variant, long style, unsigned long opts)
+{
+   if (!g_poster_vc)
+      return nil;
+   Class pcls = objc_getClass("PBUIPortalReplicaEffectView");
+   if (!pcls)
+      return nil;
+   id prov = ((id (*)(id, SEL, long))objc_msgSend)(g_poster_vc, sel_registerName("portalSourceProviderForVariant:"), variant);
+   if (!prov)
+      return nil;
+   rect_t zero = { 0, 0, 0, 0 };
+   id v = ((id (*)(id, SEL, rect_t))objc_msgSend)(send0((id)pcls, "alloc"), sel_registerName("initWithFrame:"), zero);
+   if (!v)
+      return nil;
+   ((void (*)(id, SEL, id))objc_msgSend)(v, sel_registerName("setProvider:"), prov);
+   ((void (*)(id, SEL, unsigned long))objc_msgSend)(v, sel_registerName("setTransformOptions:"), opts);
+   ((void (*)(id, SEL, long))objc_msgSend)(v, sel_registerName("requestStyle:"), style);
+   if (++portal_blur_made <= 16)
+      herodrm_log("herosb: vended live PBUIPortalReplicaEffectView (var=%ld style=%ld opts=%#lx)", variant, style, opts);
+   return v; /* +1 retained (Cocoa 'new*' convention) */
+}
+
+static id
+my_sb_new_fake_blur(id self, SEL cmd, long variant, long style, unsigned long opts)
+{
+   id orig = sb_new_fake_blur_was ? sb_new_fake_blur_was(self, cmd, variant, style, opts) : nil;
+   Class fake = objc_getClass("PBUIFakeBlurView");
+   if (!orig || (fake && ((BOOL (*)(id, SEL, Class))objc_msgSend)(orig, sel_registerName("isKindOfClass:"), fake))) {
+      id live = make_portal_effect_view(variant, style, opts);
+      if (live) {
+         if (orig)
+            CFRelease((CFTypeRef)orig);
+         return live;
+      }
+   }
+   return orig;
+}
+
+static id
+my_pb_new_fake_blur(id self, SEL cmd, long variant, long style, unsigned long opts)
+{
+   id orig = pb_new_fake_blur_was ? pb_new_fake_blur_was(self, cmd, variant, style, opts) : nil;
+   Class fake = objc_getClass("PBUIFakeBlurView");
+   if (!orig || (fake && ((BOOL (*)(id, SEL, Class))objc_msgSend)(orig, sel_registerName("isKindOfClass:"), fake))) {
+      id live = make_portal_effect_view(variant, style, opts);
+      if (live) {
+         if (orig)
+            CFRelease((CFTypeRef)orig);
+         return live;
+      }
+   }
+   return orig;
+}
+
 static long
 blur_style_for_wallpaper(long wp_style)
 {
@@ -440,16 +517,25 @@ my_wallpaper_effect_cfg(id self, SEL cmd)
    if (wallpaper_effect_cfg_was)
       wallpaper_effect_cfg_was(self, cmd);
    id blur_view = send0(self, "blurView");
+   id tblur = send0(self, "transitionBlurView");
+   Class fake = objc_getClass("PBUIFakeBlurView");
+   BOOL bv_fake = blur_view && fake && ((BOOL (*)(id, SEL, Class))objc_msgSend)(blur_view, sel_registerName("isKindOfClass:"), fake);
+   BOOL tb_fake = tblur && fake && ((BOOL (*)(id, SEL, Class))objc_msgSend)(tblur, sel_registerName("isKindOfClass:"), fake);
+   if (!bv_fake && !tb_fake) {
+      /* Already backed by live PBUIPortalReplicaEffectView / PBUIEffectTrackingReplicaView: remove any fallback view. */
+      id live = ((id (*)(id, SEL, long))objc_msgSend)(self, sel_registerName("viewWithTag:"), EFFECT_BLUR_TAG);
+      if (live)
+         ((void (*)(id, SEL, BOOL))objc_msgSend)(live, sel_registerName("setHidden:"), YES);
+      return;
+   }
    long style = ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("wallpaperStyle"));
    BOOL needs_blur = style > 2 && ((BOOL (*)(id, SEL, long))objc_msgSend)(self, sel_registerName("_needsBlurViewForStyle:"), style);
    long ube_style = needs_blur ? blur_style_for_wallpaper(style) : -1;
-   Class fake = objc_getClass("PBUIFakeBlurView");
-   if (blur_view && fake && ((BOOL (*)(id, SEL, Class))objc_msgSend)(blur_view, sel_registerName("isKindOfClass:"), fake)) {
+   if (bv_fake) {
       ((void (*)(id, SEL, BOOL))objc_msgSend)(blur_view, sel_registerName("setHidden:"), YES);
       ((void (*)(id, SEL, double))objc_msgSend)(blur_view, sel_registerName("setAlpha:"), 0.0);
    }
-   id tblur = send0(self, "transitionBlurView");
-   if (tblur && fake && ((BOOL (*)(id, SEL, Class))objc_msgSend)(tblur, sel_registerName("isKindOfClass:"), fake)) {
+   if (tb_fake) {
       ((void (*)(id, SEL, BOOL))objc_msgSend)(tblur, sel_registerName("setHidden:"), YES);
       ((void (*)(id, SEL, double))objc_msgSend)(tblur, sel_registerName("setAlpha:"), 0.0);
    }
@@ -484,11 +570,10 @@ my_wallpaper_effect_cfg(id self, SEL cmd)
 }
 
 /*
- * Without Metal, PBUIMaterialCompositor has renderer == nil, so PBUIWallpaperEffectViewBase's
- * PBUIFakeBlurView renders an empty/black IOSurface (b0=0) behind Safari Tabs and other
- * wallpaper-effect surfaces. Replace the broken PBUIFakeBlurView with a real hardware-blurred
- * UIVisualEffectView (CABackdropLayer) over the live wallpaper, and keep replica views on the
- * live portalProvider.
+ * Without Metal, PBUIMaterialCompositor has renderer == nil, so PBUIFakeBlurView renders an
+ * empty/black IOSurface (b0=0) in CoverSheet's panelWallpaperEffectView and Safari Tabs.
+ * Replace broken PBUIFakeBlurView vending with Apple's native PBUIPortalReplicaEffectView
+ * (live CAPortalLayer + _UIBackdropView) backed by PBUIPosterViewController's portal provider.
  */
 static void
 fix_wallpaper_replicas(void)
@@ -512,6 +597,35 @@ fix_wallpaper_replicas(void)
       Method m4 = class_getInstanceMethod(rep, sel_registerName("showsSnapshot"));
       if (m4) { method_setImplementation(m4, (IMP)says_no_0); hooked++; }
    }
+   Class pvc = objc_getClass("PBUIPosterViewController");
+   if (pvc) {
+      Method mp1 = class_getInstanceMethod(pvc, sel_registerName("setActiveVariant:"));
+      if (mp1 && !poster_set_var_was) {
+         poster_set_var_was = (void (*)(id, SEL, long))method_setImplementation(mp1, (IMP)my_poster_set_var);
+         hooked++;
+      }
+      Method mp2 = class_getInstanceMethod(pvc, sel_registerName("portalSourceProviderForVariant:"));
+      if (mp2 && !poster_portal_prov_was) {
+         poster_portal_prov_was = (id (*)(id, SEL, long))method_setImplementation(mp2, (IMP)my_poster_portal_prov);
+         hooked++;
+      }
+   }
+   Class sbwc = objc_getClass("SBWallpaperController");
+   if (sbwc) {
+      Method msb = class_getInstanceMethod(sbwc, sel_registerName("newFakeBlurViewForVariant:style:transformOptions:"));
+      if (msb && !sb_new_fake_blur_was) {
+         sb_new_fake_blur_was = (id (*)(id, SEL, long, long, unsigned long))method_setImplementation(msb, (IMP)my_sb_new_fake_blur);
+         hooked++;
+      }
+   }
+   Class pbwc = objc_getClass("PBUIWallpaperViewController");
+   if (pbwc) {
+      Method mpb = class_getInstanceMethod(pbwc, sel_registerName("newFakeBlurViewForVariant:style:transformOptions:"));
+      if (mpb && !pb_new_fake_blur_was) {
+         pb_new_fake_blur_was = (id (*)(id, SEL, long, long, unsigned long))method_setImplementation(mpb, (IMP)my_pb_new_fake_blur);
+         hooked++;
+      }
+   }
    Class eff = objc_getClass("PBUIWallpaperEffectViewBase");
    if (eff) {
       Method m5 = class_getInstanceMethod(eff, sel_registerName("_configureForCurrentBlurStyle"));
@@ -520,7 +634,7 @@ fix_wallpaper_replicas(void)
          hooked++;
       }
    }
-   herodrm_log("herosb: wallpaper replica + effect-view live-blur hooks installed (%d/5)", hooked);
+   herodrm_log("herosb: wallpaper replica + portal-effect-view hooks installed (%d)", hooked);
 }
 
 static void
