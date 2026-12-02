@@ -74,7 +74,7 @@ hero_hw_create_screen(void)
    else {
       const char *gt = getenv("HERO_GLTHREAD");
       if (gt && gt[0] == '1')
-         screen->caps.map_unsynchronized_thread_safe = true;
+         ((struct pipe_caps *)&screen->caps)->map_unsynchronized_thread_safe = true;
    }
    hero_screen = screen;
    return screen;

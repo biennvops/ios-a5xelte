@@ -1,0 +1,1113 @@
+diff --git a/bsd/dev/herolte_gl.c b/bsd/dev/herolte_gl.c
+index 5fc34fa..49295a9 100644
+--- a/bsd/dev/herolte_gl.c
++++ b/bsd/dev/herolte_gl.c
+@@ -54,9 +54,15 @@ uint64_t herolte_gl_dyld_flags(void);
+ 
+ static int hgl_mode = -1;
+ static int hgl_launches;
++static uint64_t hgl_last_launch_abs;
+ static int hgl_pid = -1;        /* the backboardd that got the shim */
+ static int hgl_sb_pid = -1;     /* the SpringBoard that got libherosb */
+ static int hgl_sb_launches;
++static uint64_t hgl_sb_last_launch_abs;
++SYSCTL_INT(_kern, OID_AUTO, herolte_gl_launches, CTLFLAG_RW | CTLFLAG_LOCKED, &hgl_launches, 0,
++    "backboardd EAGL shim rapid-crash launch counter (reset to 0 for live reload)");
++SYSCTL_INT(_kern, OID_AUTO, herolte_sb_launches, CTLFLAG_RW | CTLFLAG_LOCKED, &hgl_sb_launches, 0,
++    "SpringBoard libherosb rapid-crash launch counter (reset to 0 for live reload)");
+ #define HGL_APP_LIB     "/private/var/herolte/lib/libheroapp.dylib"
+ #define HGL_APP_PIDS    64
+ static int hgl_app_pids[HGL_APP_PIDS];  /* the latest applications that got libheroapp */
+@@ -318,15 +324,25 @@ herolte_gl_env_base(const char *path, int pid, const char **extra, int max)
+ 	 */
+ 	int sb = 0;
+ 	PE_parse_boot_argn("herosb", &sb, sizeof(sb));
+-	if (sb && path != NULL && strcmp(path, HGL_SB_TARGET) == 0 && max >= 1 && hgl_sb_launches < HGL_MAX_LAUNCHES) {
+-		vnode_t sbvp = NULLVP;
+-		if (vnode_lookup(HGL_SB_LIB, 0, &sbvp, vfs_context_kernel()) == 0) {
+-			vnode_put(sbvp);
+-			hgl_sb_launches++;
+-			hgl_sb_pid = pid;
+-			extra[0] = "DYLD_INSERT_LIBRARIES=" HGL_SB_LIB;
+-			printf("HEROLTE GL: SpringBoard launch %d (pid %d): libherosb inserted\n", hgl_sb_launches, pid);
+-			return 1;
++	if (sb && path != NULL && strcmp(path, HGL_SB_TARGET) == 0 && max >= 1) {
++		uint64_t now = mach_absolute_time(), ns = 0;
++		if (hgl_sb_last_launch_abs != 0 && now > hgl_sb_last_launch_abs) {
++			absolutetime_to_nanoseconds(now - hgl_sb_last_launch_abs, &ns);
++			if (ns >= 30ull * NSEC_PER_SEC) {
++				hgl_sb_launches = 0;
++			}
++		}
++		if (hgl_sb_launches < HGL_MAX_LAUNCHES) {
++			vnode_t sbvp = NULLVP;
++			if (vnode_lookup(HGL_SB_LIB, 0, &sbvp, vfs_context_kernel()) == 0) {
++				vnode_put(sbvp);
++				hgl_sb_launches++;
++				hgl_sb_last_launch_abs = now;
++				hgl_sb_pid = pid;
++				extra[0] = "DYLD_INSERT_LIBRARIES=" HGL_SB_LIB;
++				printf("HEROLTE GL: SpringBoard launch %d (pid %d): libherosb inserted\n", hgl_sb_launches, pid);
++				return 1;
++			}
+ 		}
+ 	}
+ 	/* libheroapp.dylib in the drop zone goes into every application: their last words, and no OpenGL ES that jumps to 0. */
+@@ -387,6 +403,16 @@ herolte_gl_env_base(const char *path, int pid, const char **extra, int max)
+ 	if (hgl_mode == 0 || path == NULL || strcmp(path, HGL_TARGET) != 0 || max < 3) {
+ 		return 0;
+ 	}
++	{
++		uint64_t now = mach_absolute_time(), ns = 0;
++		if (hgl_last_launch_abs != 0 && now > hgl_last_launch_abs) {
++			absolutetime_to_nanoseconds(now - hgl_last_launch_abs, &ns);
++			if (ns >= 30ull * NSEC_PER_SEC) {
++				hgl_launches = 0;
++			}
++		}
++		hgl_last_launch_abs = now;
++	}
+ 	int launch = ++hgl_launches;
+ 	if (launch > HGL_MAX_LAUNCHES) {
+ 		printf("HEROLTE GL: backboardd launch %d: stock (the shim had %d launches)\n",
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index f3ce953..b7e1c40 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -374,7 +374,39 @@ static uint32_t hg_affinity = 1;
+  * 2: and not after vertex jobs either, whose results the fragment job reads through the same cache.
+  */
+ static uint32_t hg_flush_mode = 3;      /* 3: JS1 END_FLUSH_CLEAN + HW flush reduction (1 = full clean+inv) */
+-static uint32_t hg_pipe_on = 1;         /* 0378: overlap JS0(k) fragment with JS1(k+1) vertex/tiler on Mali-T880 */
++static uint32_t hg_pipe_on = 2;         /* 0398: 2 = continuous JS_HEAD_NEXT dual-slot, 1 = 0378 pair, 0 = serial */
++static uint32_t hg_l2_opt = 0;          /* 0398: 1 = L2-retaining END_FLUSH_CLEAN on intermediate GPU-only JS0 */
++static uint32_t hg_irq_mode = 1;        /* 0398: 1 = hybrid 120us spin + CPU1 JOB_IRQ, 0 = spin+nap */
++SYSCTL_UINT(_kern, OID_AUTO, herolte_gpu_pipe, CTLFLAG_RW | CTLFLAG_LOCKED, &hg_pipe_on, 0,
++    "Mali-T880 pipelining (0=serial, 1=pair, 2=JS_HEAD_NEXT continuous)");
++SYSCTL_UINT(_kern, OID_AUTO, herolte_gpu_l2opt, CTLFLAG_RW | CTLFLAG_LOCKED, &hg_l2_opt, 0,
++    "Mali-T880 intermediate JS0 L2 retention (0=full clean+inv, 1=clean only)");
++SYSCTL_UINT(_kern, OID_AUTO, herolte_gpu_irq, CTLFLAG_RW | CTLFLAG_LOCKED, &hg_irq_mode, 0,
++    "Mali-T880 hybrid spin+JOB_IRQ wakeup on CPU 1 (0=poll+nap, 1=hybrid IRQ)");
++
++struct herogpu_status_page {
++	volatile uint64_t done_seq;
++	volatile uint64_t gpu_us;
++	volatile uint32_t caps;
++	uint32_t reserved;
++};
++static struct herogpu_status_page *hg_status_page;
++void herolte_gpu_set_status_page(void *page);
++void
++herolte_gpu_set_status_page(void *page)
++{
++	hg_status_page = (struct herogpu_status_page *)page;
++}
++
++static inline void
++hg_status_publish(uint64_t done, uint64_t gpu_us)
++{
++	struct herogpu_status_page *sp = hg_status_page;
++	if (sp != NULL) {
++		__atomic_store_n(&sp->gpu_us, gpu_us, __ATOMIC_RELAXED);
++		__atomic_store_n(&sp->done_seq, done, __ATOMIC_RELEASE);
++	}
++}
+ static uint32_t hg_shader_mask;
+ static int hg_up_state;                 /* 0 not tried, 1 up, -1 failed */
+ /* GPU VA of the job chain hg_run() starts, and of its header (for the log). */
+@@ -405,7 +437,7 @@ static void hgu_flush_if_dirty_locked(void);
+  * for hg_q_done >= hg_q_tail on fWorkLoop so backboardd never stalls in glFinish() at frame_end().
+  */
+ #define HG_Q_SIZE 256
+-static struct { uint64_t jc; uint8_t js; } hg_q[HG_Q_SIZE];
++static struct { uint64_t jc; uint8_t js; uint8_t flags; } hg_q[HG_Q_SIZE];
+ static uint64_t hg_q_tail, hg_q_done, hg_q_gpu_us;
+ static bool hg_q_started;
+ static int hg_q_work_ev, hg_q_done_ev;
+@@ -991,22 +1023,22 @@ static bool
+ hg_irq_ready(void)
+ {
+ 	if (hg_irq_state == 0) {
+-		/* (0344, S7) off by default: boot-0342 with it 19.5 fps on average (31.4 with the asleep polling, 0338b) */
+-		uint32_t on = 0;
++		uint32_t on = 1;
+ 		PE_parse_boot_argn("herogpuirq", &on, sizeof(on));
++		hg_irq_mode = on ? 1u : 0u;
+ 		hg_irq_state = -1;
+ 		if (on && hg_gpu) {
+ 			hg_wr(hg_gpu, JOB_IRQ_MASK, 0);
+ 			hg_wr(hg_gpu, MMU_IRQ_MASK, 0);
+ 			hg_wr(hg_gpu, GPU_IRQ_MASK, 0);
+-			bool ok = herolte_gic_route_spi(256, 0) && herolte_gic_route_spi(257, 0) &&
+-			    herolte_gic_route_spi(258, 0);
++			bool ok = herolte_gic_route_spi(256, 1) && herolte_gic_route_spi(257, 1) &&
++			    herolte_gic_route_spi(258, 1);
+ 			hg_irq_state = ok ? 1 : -1;
+ 		}
+-		printf("NOTEFE GPUIRQ: %s\n", hg_irq_state == 1 ? "job waits on INTID 256-258 (CPU 0)" :
++		printf("HEROLTE GPUIRQ: %s\n", hg_irq_state == 1 ? "hybrid spin+IRQ on INTID 256-258 (CPU 1)" :
+ 		    on ? "routing failed, polling" : "off (herogpuirq=0), polling");
+ 	}
+-	return hg_irq_state == 1;
++	return hg_irq_state == 1 && hg_irq_mode != 0;
+ }
+ 
+ static bool
+@@ -3155,65 +3187,301 @@ herolte_gpu_pin_little(int cpu)
+ 	}
+ }
+ 
++/*
++ * (0398) Continuous Mali-T880 dual-slot JS_HEAD_NEXT pipelined feeder.
++ * Keeps JS0 (fragment) loaded up to 2 deep via JS0_HEAD_NEXT so hardware transitions
++ * between consecutive fragment jobs in 0 GPU cycles, while overlapping JS1 (vertex/tiler)
++ * of the next batch in parallel. Preserves strict Panfrost JS1(k) -> JS0(k) and in-order
++ * JS0/JS1 dependencies, handles lazy MMU flushes safely between idle drains, and uses
++ * hybrid 120 us spin + CPU-1 JOB_IRQ wakeup for longer fragment jobs.
++ * Called with hg_mtx held, hg_up_state == 1, hg_as_ok == true.
++ */
+ static void
+-hg_worker_thread(__unused void *arg, __unused wait_result_t wr)
++hg_run_pipe_locked(void)
+ {
+-	herolte_gpu_pin_little(1); /* Cortex-A53: keeps GPU polling off big Mongoose cores */
+-	lck_mtx_lock(hg_q_mtx);
++	uint32_t aff = hg_shader_mask ? hg_shader_mask : hg_rd(hg_gpu, SHADER_PRESENT_LO);
++	uint64_t next_q = hg_q_done;
++	uint64_t slot_seq[2][2] = {{0, 0}, {0, 0}};
++	uint8_t depth[2] = {0, 0};
++	uint64_t busy_start = 0;
++	uint64_t wait_start = 0;
++	uint32_t max_jobs = 64; /* yield hg_mtx periodically so display/power paths stay snappy */
++	uint32_t done_jobs = 0;
++
++	hgu_flush_if_dirty_locked();
++	hg_wr(hg_gpu, MMU_IRQ_CLEAR, 0xffffffffu);
++	hg_wr(hg_gpu, JOB_IRQ_CLEAR, 0xffffffffu);
++	__asm__ volatile ("dsb sy" ::: "memory");
++
+ 	for (;;) {
+-		while (hg_q_done == hg_q_tail) {
+-			(void)lck_mtx_sleep(hg_q_mtx, LCK_SLEEP_DEFAULT, (event_t)&hg_q_work_ev, THREAD_UNINT);
++		/* 1. Feed ready jobs into JS0 (up to 2 deep via HEAD_NEXT) and JS1 (1 deep). */
++		uint64_t tail = __atomic_load_n(&hg_q_tail, __ATOMIC_ACQUIRE);
++		bool mmu_dirty = __atomic_load_n(&hg_mmu_dirty, __ATOMIC_ACQUIRE) != 0;
++		if (mmu_dirty && depth[0] == 0 && depth[1] == 0) {
++			hgu_flush_if_dirty_locked();
++			mmu_dirty = false;
++		}
++		while (!mmu_dirty && done_jobs < max_jobs && next_q < tail) {
++			uint64_t jc = hg_q[next_q % HG_Q_SIZE].jc;
++			unsigned js = hg_q[next_q % HG_Q_SIZE].js ? 1u : 0u;
++			uint8_t flags = hg_q[next_q % HG_Q_SIZE].flags;
++			if (jc == 0) {
++				next_q++;
++				continue;
++			}
++			/* Strict dependency: JS0(k) cannot start until any prior JS1 (< k) has completed. */
++			if (js == 0 && depth[1] > 0 && slot_seq[1][0] < next_q) {
++				break;
++			}
++			/* Cap JS1 to 1 in flight (prevents racing on shared tiler heap) and JS0 to 2 (HEAD + HEAD_NEXT). */
++			uint8_t cap = (js == 0) ? 2u : 1u;
++			if (depth[js] >= cap) {
++				break;
++			}
++			uint32_t sbase = JS_BASE(js);
++			if (depth[js] == 1 && (hg_rd(hg_gpu, sbase + 0x60) & 1u) != 0) {
++				break; /* HEAD_NEXT still occupied */
++			}
++			uint32_t flush_start = (hg_flush_mode >= 1) ? 0 : (3u << 8);
++			uint32_t flush_red = (hg_flush_mode >= 3) ? (1u << 14) : 0;
++			uint32_t flush_end;
++			if (js == 1) {
++				flush_end = (hg_flush_mode >= 3) ? (1u << 12) : (3u << 12);
++			} else if (hg_l2_opt && !(flags & 1u)) {
++				flush_end = (1u << 12); /* intermediate GPU-only JS0: clean without invalidating L2 */
++			} else {
++				flush_end = (3u << 12);
++			}
++			if (flush_red) {
++				hg_wr(hg_gpu, sbase + 0x70, hg_rd(hg_gpu, 0x38));
++			}
++			hg_wr(hg_gpu, sbase + 0x40, (uint32_t)jc);
++			hg_wr(hg_gpu, sbase + 0x44, (uint32_t)(jc >> 32));
++			hg_wr(hg_gpu, sbase + 0x50, aff);
++			hg_wr(hg_gpu, sbase + 0x54, 0);
++			hg_wr(hg_gpu, sbase + 0x58, (8u << 16) | flush_start | flush_end | flush_red);
++			hg_wr(hg_gpu, sbase + 0x60, 1);
++
++			if (depth[0] == 0 && depth[1] == 0) {
++				busy_start = mach_absolute_time();
++			}
++			slot_seq[js][depth[js]++] = next_q;
++			next_q++;
++			wait_start = mach_absolute_time();
++		}
++
++		/* Advance hg_q_done if any null jobs skipped ahead while idle. */
++		if (depth[0] == 0 && depth[1] == 0) {
++			if (next_q > hg_q_done) {
++				lck_mtx_lock(hg_q_mtx);
++				hg_q_done = next_q;
++				hg_status_publish(hg_q_done, hg_q_gpu_us);
++				if (hg_q_waiters > 0) {
++					thread_wakeup((event_t)&hg_q_done_ev);
++				}
++				lck_mtx_unlock(hg_q_mtx);
++			}
++			if (next_q >= __atomic_load_n(&hg_q_tail, __ATOMIC_ACQUIRE) || done_jobs >= max_jobs) {
++				break;
++			}
++			continue;
+ 		}
+-		lck_mtx_unlock(hg_q_mtx);
+ 
+-		lck_mtx_lock(hg_mtx);
+-		hg_g3d_wake_locked();
+-		for (unsigned burst = 0; burst < 16; burst++) {
+-			lck_mtx_lock(hg_q_mtx);
+-			if (hg_q_done == hg_q_tail) {
+-				lck_mtx_unlock(hg_q_mtx);
++		/* 2. Wait for ANY active slot to complete (hybrid 120 us spin + CPU-1 JOB_IRQ). */
++		uint32_t want_done = (depth[0] ? (1u << 0) : 0u) | (depth[1] ? (1u << 1) : 0u);
++		uint32_t want_fail = (depth[0] ? (1u << 16) : 0u) | (depth[1] ? (1u << 17) : 0u);
++		uint32_t jirq = 0, mirq = 0, girq = 0;
++		bool use_irq = hg_irq_ready();
++		unsigned spin_us = 0;
++
++		for (;;) {
++			jirq = hg_rd(hg_gpu, JOB_IRQ_RAWSTAT);
++			if (jirq & (want_done | want_fail)) {
++				break;
++			}
++			if (hg_us_since(wait_start) >= 200000ull) {
++				mirq = hg_rd(hg_gpu, MMU_IRQ_RAWSTAT);
++				girq = hg_rd(hg_gpu, GPU_IRQ_RAWSTAT);
+ 				break;
+ 			}
+-			uint64_t jc = hg_q[hg_q_done % HG_Q_SIZE].jc;
+-			unsigned js = hg_q[hg_q_done % HG_Q_SIZE].js;
+-			uint64_t jc_next = 0;
+-			bool paired = false;
+-			if (hg_pipe_on && js == 0 && (hg_q_done + 1) < hg_q_tail &&
+-			    hg_q[(hg_q_done + 1) % HG_Q_SIZE].js == 1 &&
+-			    hg_q[(hg_q_done + 1) % HG_Q_SIZE].jc != 0) {
+-				jc_next = hg_q[(hg_q_done + 1) % HG_Q_SIZE].jc;
+-				paired = true;
++			if (spin_us < 120u) {
++				delay(1);
++				spin_us++;
++				continue;
++			}
++			mirq = hg_rd(hg_gpu, MMU_IRQ_RAWSTAT);
++			girq = hg_rd(hg_gpu, GPU_IRQ_RAWSTAT);
++			if (mirq || (girq & 0x81u)) {
++				break;
++			}
++			if (use_irq) {
++				assert_wait_timeout((event_t)&hg_irq_event, THREAD_UNINT, 2000, NSEC_PER_USEC);
++				hg_irq_armed = 1;
++				hg_wr(hg_gpu, JOB_IRQ_MASK, want_done | want_fail);
++				hg_wr(hg_gpu, MMU_IRQ_MASK, 0xffffffffu);
++				hg_wr(hg_gpu, GPU_IRQ_MASK, 0x81u);
++				__asm__ volatile ("dsb sy" ::: "memory");
++				jirq = hg_rd(hg_gpu, JOB_IRQ_RAWSTAT);
++				mirq = hg_rd(hg_gpu, MMU_IRQ_RAWSTAT);
++				girq = hg_rd(hg_gpu, GPU_IRQ_RAWSTAT);
++				if ((jirq & (want_done | want_fail)) || mirq || (girq & 0x81u)) {
++					clear_wait(current_thread(), THREAD_AWAKENED);
++				} else {
++					hg_irq_slept++;
++					(void)thread_block(THREAD_CONTINUE_NULL);
++				}
++				hg_irq_armed = 0;
++				hg_wr(hg_gpu, JOB_IRQ_MASK, 0);
++				hg_wr(hg_gpu, MMU_IRQ_MASK, 0);
++				hg_wr(hg_gpu, GPU_IRQ_MASK, 0);
++				if (hg_irq_slept >= 200 && hg_irq_count == 0) {
++					hg_irq_state = -1;
++					use_irq = false;
++					printf("HEROLTE GPUIRQ: no interrupt after %u sleeps: polling\n", hg_irq_slept);
++				}
++			} else if (hg_sleep_us >= 10 && hg_sleep_us <= 5000) {
++				hg_usleep(hg_sleep_us);
++			} else {
++				delay(2);
++			}
++		}
++
++		/* 3. Handle fault or timeout. */
++		if ((jirq & want_fail) || mirq || (girq & 0x81u) || !(jirq & want_done)) {
++			mirq = hg_rd(hg_gpu, MMU_IRQ_RAWSTAT);
++			girq = hg_rd(hg_gpu, GPU_IRQ_RAWSTAT);
++			printf("HEROLTE GPU: pipe fault jirq=%#x mirq=%#x girq=%#x d=%u/%u st0=%#x st1=%#x\n",
++			    jirq, mirq, girq, depth[0], depth[1],
++			    hg_rd(hg_gpu, JS_BASE(0) + 0x24), hg_rd(hg_gpu, JS_BASE(1) + 0x24));
++			hg_recover("HEROGPU pipe");
++			uint64_t dt = busy_start ? hg_us_since(busy_start) : 0;
++			lck_mtx_lock(hg_q_mtx);
++			hg_q_done = next_q;
++			hg_q_gpu_us += dt;
++			hg_status_publish(hg_q_done, hg_q_gpu_us);
++			if (hg_q_waiters > 0) {
++				thread_wakeup((event_t)&hg_q_done_ev);
+ 			}
+ 			lck_mtx_unlock(hg_q_mtx);
++			return;
++		}
+ 
+-			uint64_t dt = 0;
+-			if (hg_up_state == 1 && jc != 0) {
+-				uint64_t start = mach_absolute_time();
+-				if (paired) {
+-					hg_run_pair(jc, jc_next);
++		/* 4. Retire completed slot entries and clear only observed done bits. */
++		uint32_t clr = jirq & want_done;
++		hg_wr(hg_gpu, JOB_IRQ_CLEAR, clr);
++		for (unsigned s = 0; s < 2; s++) {
++			if (!(clr & (1u << s)) || depth[s] == 0) {
++				continue;
++			}
++			if (depth[s] == 2) {
++				uint32_t st = hg_rd(hg_gpu, JS_BASE(s) + 0x24) & 0xffu;
++				uint32_t ncmd = hg_rd(hg_gpu, JS_BASE(s) + 0x60) & 1u;
++				if (st != 0x08u && ncmd == 0) {
++					/* Both HEAD and HEAD_NEXT completed! */
++					depth[s] = 0;
++					done_jobs += 2;
+ 				} else {
+-					hg_affinity = hg_shader_mask ? hg_shader_mask : hg_rd(hg_gpu, SHADER_PRESENT_LO);
+-					hg_job_va = jc;
+-					hg_job_cpu = 0;
+-					hg_run_quiet = true;
+-					hg_run_nap = true;
+-					(void)hg_run(js, js ? "HEROGPU fifo JS1" : "HEROGPU fifo JS0");
+-					hg_run_nap = false;
+-					hg_run_quiet = false;
+-					hg_job_va = HG_TEST_VA;
+-					hg_affinity = 1;
++					/* HEAD completed, HEAD_NEXT promoted to HEAD. */
++					slot_seq[s][0] = slot_seq[s][1];
++					depth[s] = 1;
++					done_jobs += 1;
+ 				}
+-				dt = hg_us_since(start);
++			} else {
++				depth[s] = 0;
++				done_jobs += 1;
++			}
++		}
++
++		uint64_t new_done = next_q;
++		for (unsigned s = 0; s < 2; s++) {
++			if (depth[s] > 0 && slot_seq[s][0] < new_done) {
++				new_done = slot_seq[s][0];
+ 			}
++		}
++		uint64_t now = mach_absolute_time();
++		uint64_t dt = busy_start ? hg_us_since(busy_start) : 0;
++		busy_start = (depth[0] || depth[1]) ? now : 0;
++		wait_start = now;
+ 
++		if (new_done > hg_q_done || dt > 0) {
+ 			lck_mtx_lock(hg_q_mtx);
+-			hg_q_done += paired ? 2u : 1u;
++			if (new_done > hg_q_done) {
++				hg_q_done = new_done;
++			}
+ 			hg_q_gpu_us += dt;
++			hg_status_publish(hg_q_done, hg_q_gpu_us);
+ 			if (hg_q_waiters > 0) {
+ 				thread_wakeup((event_t)&hg_q_done_ev);
+ 			}
+ 			lck_mtx_unlock(hg_q_mtx);
+ 		}
++	}
++}
++
++static void
++hg_worker_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	herolte_gpu_pin_little(1); /* Cortex-A53: keeps GPU polling off big Mongoose cores */
++	lck_mtx_lock(hg_q_mtx);
++	for (;;) {
++		while (hg_q_done == hg_q_tail) {
++			(void)lck_mtx_sleep(hg_q_mtx, LCK_SLEEP_DEFAULT, (event_t)&hg_q_work_ev, THREAD_UNINT);
++		}
++		lck_mtx_unlock(hg_q_mtx);
++
++		lck_mtx_lock(hg_mtx);
++		hg_g3d_wake_locked();
++		if (hg_pipe_on >= 2 && hg_up_state == 1 && hg_as_ok) {
++			hg_run_pipe_locked();
++		} else {
++			for (unsigned burst = 0; burst < 16; burst++) {
++				lck_mtx_lock(hg_q_mtx);
++				if (hg_q_done == hg_q_tail) {
++					lck_mtx_unlock(hg_q_mtx);
++					break;
++				}
++				uint64_t jc = hg_q[hg_q_done % HG_Q_SIZE].jc;
++				unsigned js = hg_q[hg_q_done % HG_Q_SIZE].js;
++				uint64_t jc_next = 0;
++				bool paired = false;
++				if (hg_pipe_on == 1 && js == 0 && (hg_q_done + 1) < hg_q_tail &&
++				    hg_q[(hg_q_done + 1) % HG_Q_SIZE].js == 1 &&
++				    hg_q[(hg_q_done + 1) % HG_Q_SIZE].jc != 0) {
++					jc_next = hg_q[(hg_q_done + 1) % HG_Q_SIZE].jc;
++					paired = true;
++				}
++				lck_mtx_unlock(hg_q_mtx);
++
++				uint64_t dt = 0;
++				if (hg_up_state == 1 && jc != 0) {
++					uint64_t start = mach_absolute_time();
++					if (paired) {
++						hg_run_pair(jc, jc_next);
++					} else {
++						hg_affinity = hg_shader_mask ? hg_shader_mask : hg_rd(hg_gpu, SHADER_PRESENT_LO);
++						hg_job_va = jc;
++						hg_job_cpu = 0;
++						hg_run_quiet = true;
++						hg_run_nap = true;
++						(void)hg_run(js, js ? "HEROGPU fifo JS1" : "HEROGPU fifo JS0");
++						hg_run_nap = false;
++						hg_run_quiet = false;
++						hg_job_va = HG_TEST_VA;
++						hg_affinity = 1;
++					}
++					dt = hg_us_since(start);
++				}
++
++				lck_mtx_lock(hg_q_mtx);
++				hg_q_done += paired ? 2u : 1u;
++				hg_q_gpu_us += dt;
++				hg_status_publish(hg_q_done, hg_q_gpu_us);
++				if (hg_q_waiters > 0) {
++					thread_wakeup((event_t)&hg_q_done_ev);
++				}
++				lck_mtx_unlock(hg_q_mtx);
++			}
++		}
+ 		__atomic_store_n(&hg_g3d_last_job_at, mach_absolute_time(), __ATOMIC_RELEASE);
+ 		lck_mtx_unlock(hg_mtx);
+ 
+@@ -3245,7 +3513,8 @@ herolte_gpu_enqueue_batch(const uint64_t *pairs, unsigned count, uint64_t *done_
+ 	uint64_t seq = hg_q_tail;
+ 	for (unsigned i = 0; i < count; i++) {
+ 		uint64_t jc = pairs[2 * i];
+-		unsigned js = pairs[2 * i + 1] ? 1u : 0u;
++		unsigned js = (unsigned)(pairs[2 * i + 1] & 1u);
++		uint8_t flags = (uint8_t)((pairs[2 * i + 1] >> 1) & 1u);
+ 		if (jc == 0) {
+ 			continue;
+ 		}
+@@ -3256,6 +3525,7 @@ herolte_gpu_enqueue_batch(const uint64_t *pairs, unsigned count, uint64_t *done_
+ 		}
+ 		hg_q[hg_q_tail % HG_Q_SIZE].jc = jc;
+ 		hg_q[hg_q_tail % HG_Q_SIZE].js = (uint8_t)js;
++		hg_q[hg_q_tail % HG_Q_SIZE].flags = flags;
+ 		seq = hg_q_tail + 1;
+ 		__atomic_store_n(&hg_q_tail, seq, __ATOMIC_RELEASE);
+ 	}
+@@ -3300,6 +3570,7 @@ herolte_gpu_enqueue(unsigned js, uint64_t jc, uint64_t *done_out, uint64_t *gpu_
+ 	}
+ 	hg_q[hg_q_tail % HG_Q_SIZE].jc = jc;
+ 	hg_q[hg_q_tail % HG_Q_SIZE].js = (uint8_t)js;
++	hg_q[hg_q_tail % HG_Q_SIZE].flags = 1;
+ 	uint64_t seq = hg_q_tail + 1;
+ 	__atomic_store_n(&hg_q_tail, seq, __ATOMIC_RELEASE);
+ 	uint64_t done = hg_q_done;
+@@ -6687,6 +6958,19 @@ zc_setup_locked(uint32_t bpr, uint32_t w, uint32_t h)
+ 	return true;
+ }
+ 
++uint32_t herolte_zc_active_pa(void);
++uint32_t
++herolte_zc_active_pa(void)
++{
++	if (__atomic_load_n(&hvg_state, __ATOMIC_ACQUIRE) == 1 && hvg_vgr != 0) {
++		return hg_rd(hvg_vgr, 0xb74);
++	}
++	if (__atomic_load_n(&hfb_state, __ATOMIC_ACQUIRE) == 1 && hfb_g1 != 0) {
++		return hg_rd(hfb_g1, 0xb74);
++	}
++	return 0;
++}
++
+ bool notefe_zc_flip(uint64_t pa, uint32_t bpr, uint32_t w, uint32_t h);
+ bool
+ notefe_zc_flip(uint64_t pa, uint32_t bpr, uint32_t w, uint32_t h)
+@@ -6708,7 +6992,8 @@ notefe_zc_flip(uint64_t pa, uint32_t bpr, uint32_t w, uint32_t h)
+ 		/* Lock-free steady-state VGR0 zero-copy flip (~5 us, zero Mali work, zero hg_mtx contention). */
+ 		if (__atomic_load_n(&hvg_state, __ATOMIC_ACQUIRE) == 1 && hvg_vgr != 0 &&
+ 		    w == hvg_w && h == hvg_h && sp == hvg_stride && !(hg_rd(hvg_vgr, 0x04) & (1u << 19))) {
+-			if (hg_rd(hvg_vgr, 0xb74) != (uint32_t)pa) {
++			uint32_t eff = (hg_rd(hvg_vgr, 0x1c) & 1u) ? hg_rd(hvg_vgr, 0x74) : hg_rd(hvg_vgr, 0xb74);
++			if (eff != (uint32_t)pa) {
+ 				hg_wr(hvg_vgr, 0x74, (uint32_t)pa);
+ 				hg_wr(hvg_vgr, 0x1c, 1);
+ 				if (++hzc_flips <= 5 || hzc_flips % 2000 == 0) {
+@@ -6723,7 +7008,8 @@ notefe_zc_flip(uint64_t pa, uint32_t bpr, uint32_t w, uint32_t h)
+ 		    __atomic_load_n(&hfb_state, __ATOMIC_ACQUIRE) == 1 &&
+ 		    __atomic_load_n(&hvg_state, __ATOMIC_ACQUIRE) == 0 && hfb_g1 != 0 &&
+ 		    !(hg_rd(hfb_g1, 0x04) & (1u << 19))) {
+-			if (hg_rd(hfb_g1, 0xb74) != (uint32_t)pa) {
++			uint32_t eff = (hg_rd(hfb_g1, 0x1c) & 1u) ? hg_rd(hfb_g1, 0x74) : hg_rd(hfb_g1, 0xb74);
++			if (eff != (uint32_t)pa) {
+ 				hg_wr(hfb_g1, 0x74, (uint32_t)pa);
+ 				hg_wr(hfb_g1, 0x1c, 1);
+ 				if (++hzc_flips <= 5 || hzc_flips % 2000 == 0) {
+diff --git a/iokit/Kernel/arm/HeroGPU.cpp b/iokit/Kernel/arm/HeroGPU.cpp
+index e55d592..873d57b 100644
+--- a/iokit/Kernel/arm/HeroGPU.cpp
++++ b/iokit/Kernel/arm/HeroGPU.cpp
+@@ -52,6 +52,9 @@ uint64_t herolte_gpu_enqueue(unsigned js, uint64_t jc, uint64_t *done_out, uint6
+ uint64_t herolte_gpu_wait_seq(uint64_t seq, bool nonblock, uint64_t *gpu_us_out);
+ uint64_t herolte_gpu_enqueue_batch(const uint64_t *pairs, unsigned count, uint64_t *done_out, uint64_t *gpu_us_out);
+ void herolte_gpu_pin_render_big(void);
++void herolte_gpu_pin_big_cpu(int cpu, const char *who);
++void herolte_gpu_pin_little(int cpu);
++void herolte_gpu_set_status_page(void *page);
+ bool herolte_gpu_needs_repin(void);
+ void herolte_gpu_clear_repin(void);
+ }
+@@ -69,6 +72,8 @@ enum {
+ 	kHeroGPUEnqueue     = 9,
+ 	kHeroGPUWaitSeq     = 10,
+ 	kHeroGPUEnqueueBatch = 11,
++	kHeroGPUStatusPage   = 12,
++	kHeroGPUFreeBatch    = 13,
+ };
+ 
+ #define HEROGPU_MAX_BOS         4096
+@@ -134,6 +139,7 @@ struct herogpu_bo {
+ 	IOMemoryMap              *umap;
+ 	uint64_t                  va;
+ 	uint32_t                  pages;
++	bool                      dirty;        /* (0398) recycled pool BO awaiting background zero+clean */
+ };
+ 
+ static bool
+@@ -321,6 +327,8 @@ class IOAcceleratorES : public IOService {
+ 
+ OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
+ 
++static IOBufferMemoryDescriptor *gStatusMem;
++
+ class HeroGPUUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(HeroGPUUserClient);
+ 
+@@ -328,10 +336,21 @@ class HeroGPUUserClient : public IOUserClient {
+ 	IOLock            *fLock;
+ 	struct herogpu_bo *fBOs;          /* handle = index + 1 */
+ 	bool               fPinnedBig;
++	thread_t           fRenderThread;
++	bool               fPinnedCA;
++	IOMemoryMap       *fStatusMap;    /* (0398) shared read-only GPU done_seq/gpu_us page */
+ 	struct herogpu_bo *fPool;         /* (0382) recycled normal BOs with mem + GPU VA + umap kept */
+ 	unsigned           fPoolCount;
+ 	uint64_t           fPoolBytes;
++	bool               fScrubStarted;
++	bool               fScrubRunning;
++	bool               fScrubStop;
++	bool               fScrubWaiting;
++	int                fScrubEv;
+ 	void               drainPool(void);
++	void               recycleBO(struct herogpu_bo *bo);
++	void               stopScrubber(void);
++	static void        scrubThread(void *arg, wait_result_t wr);
+ 
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+@@ -351,10 +370,18 @@ HeroGPU::start(IOService *provider)
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
++	if (gStatusMem == NULL) {
++		gStatusMem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++		    kIODirectionInOut | kIOMemoryKernelUserShared, 0x1000, 0x1000);
++		if (gStatusMem != NULL) {
++			bzero(gStatusMem->getBytesNoCopy(), 0x1000);
++			herolte_gpu_set_status_page(gStatusMem->getBytesNoCopy());
++		}
++	}
+ 	setProperty(kIOUserClientClassKey, "HeroGPUUserClient");
+ 	setProperty("GPU", "Mali-T880 MP12");
+ 	registerService();
+-	IOLog("HEROGPU: registered\n");
++	IOLog("HEROGPU: registered (status_page=%d)\n", gStatusMem != NULL);
+ 	int accel = 1;
+ 	PE_parse_boot_argn("heroaccel", &accel, sizeof(accel));
+ 	if (accel) {
+@@ -387,9 +414,105 @@ HeroGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type
+ 	return fLock != NULL && fBOs != NULL && fPool != NULL && herolte_gpu_up();
+ }
+ 
++void
++HeroGPUUserClient::scrubThread(void *arg, __unused wait_result_t wr)
++{
++	HeroGPUUserClient *uc = (HeroGPUUserClient *)arg;
++	herolte_gpu_pin_little(3); /* Cortex-A53: scrub recycled BOs off big Mongoose cores */
++	IOLockLock(uc->fLock);
++	for (;;) {
++		if (uc->fScrubStop) {
++			break;
++		}
++		int idx = -1;
++		for (unsigned p = 0; p < uc->fPoolCount; p++) {
++			if (uc->fPool[p].dirty) {
++				idx = (int)p;
++				break;
++			}
++		}
++		if (idx < 0) {
++			uc->fScrubWaiting = true;
++			IOLockSleep(uc->fLock, &uc->fScrubEv, THREAD_UNINT);
++			uc->fScrubWaiting = false;
++			continue;
++		}
++		struct herogpu_bo bo = uc->fPool[idx];
++		uint64_t bytes = (uint64_t)bo.pages * 0x1000;
++		uc->fPool[idx] = uc->fPool[--uc->fPoolCount];
++		bzero(&uc->fPool[uc->fPoolCount], sizeof(uc->fPool[0]));
++		uc->fPoolBytes -= bytes;
++		IOLockUnlock(uc->fLock);
++
++		uintptr_t k = (uintptr_t)bo.mem->getBytesNoCopy();
++		herogpu_bo_zero_clean(k, bytes);
++		bo.dirty = false;
++
++		IOLockLock(uc->fLock);
++		if (uc->fScrubStop || uc->fPool == NULL || uc->fPoolCount >= 96 ||
++		    uc->fPoolBytes + bytes > (128ull << 20)) {
++			IOLockUnlock(uc->fLock);
++			herogpu_bo_free(&bo);
++			IOLockLock(uc->fLock);
++		} else {
++			uc->fPool[uc->fPoolCount++] = bo;
++			uc->fPoolBytes += bytes;
++		}
++	}
++	uc->fScrubRunning = false;
++	IOLockWakeup(uc->fLock, &uc->fScrubRunning, false);
++	IOLockUnlock(uc->fLock);
++}
++
++void
++HeroGPUUserClient::stopScrubber(void)
++{
++	if (fLock == NULL) {
++		return;
++	}
++	IOLockLock(fLock);
++	if (fScrubRunning) {
++		fScrubStop = true;
++		IOLockWakeup(fLock, &fScrubEv, false);
++		while (fScrubRunning) {
++			IOLockSleep(fLock, &fScrubRunning, THREAD_UNINT);
++		}
++	}
++	IOLockUnlock(fLock);
++}
++
++void
++HeroGPUUserClient::recycleBO(struct herogpu_bo *bo)
++{
++	uint64_t bytes = (uint64_t)bo->pages * 0x1000;
++	if (bo->surface == NULL && bo->mem != NULL && fPool != NULL && !fScrubStop &&
++	    bytes <= (16ull << 20) && fPoolCount < 96 &&
++	    fPoolBytes + bytes <= (128ull << 20)) {
++		bo->dirty = true;
++		fPool[fPoolCount++] = *bo;
++		fPoolBytes += bytes;
++		bzero(bo, sizeof(*bo));
++		if (!fScrubStarted) {
++			fScrubStarted = true;
++			fScrubRunning = true;
++			thread_t th = THREAD_NULL;
++			if (kernel_thread_start(&HeroGPUUserClient::scrubThread, this, &th) == KERN_SUCCESS) {
++				thread_deallocate(th);
++			} else {
++				fScrubRunning = false;
++			}
++		} else if (fScrubWaiting) {
++			IOLockWakeup(fLock, &fScrubEv, true);
++		}
++	} else {
++		herogpu_bo_free(bo);
++	}
++}
++
+ IOReturn
+ HeroGPUUserClient::clientClose(void)
+ {
++	stopScrubber();
+ 	terminate();
+ 	return kIOReturnSuccess;
+ }
+@@ -410,6 +533,8 @@ HeroGPUUserClient::drainPool(void)
+ void
+ HeroGPUUserClient::free(void)
+ {
++	stopScrubber();
++	OSSafeReleaseNULL(fStatusMap);
+ 	drainPool();
+ 	if (fPool != NULL) {
+ 		IOFreeData(fPool, 96 * sizeof(*fPool));
+@@ -459,17 +584,26 @@ HeroGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
+ 		uint32_t need_pages = (uint32_t)(need_bytes / 0x1000);
+ 		bool reused = false;
+ 		if (need_pages > 0 && fPool != NULL) {
++			int best = -1;
+ 			for (unsigned p = 0; p < fPoolCount; p++) {
+ 				if (fPool[p].pages == need_pages) {
+-					fBOs[i] = fPool[p];
+-					fPool[p] = fPool[--fPoolCount];
+-					bzero(&fPool[fPoolCount], sizeof(fPool[0]));
+-					fPoolBytes -= need_bytes;
++					best = (int)p;
++					if (!fPool[p].dirty) {
++						break; /* already scrubbed on A53: 0 us zeroing! */
++					}
++				}
++			}
++			if (best >= 0) {
++				fBOs[i] = fPool[best];
++				fPool[best] = fPool[--fPoolCount];
++				bzero(&fPool[fPoolCount], sizeof(fPool[0]));
++				fPoolBytes -= need_bytes;
++				if (fBOs[i].dirty) {
+ 					uintptr_t k = (uintptr_t)fBOs[i].mem->getBytesNoCopy();
+ 					herogpu_bo_zero_clean(k, need_bytes);
+-					reused = true;
+-					break;
++					fBOs[i].dirty = false;
+ 				}
++				reused = true;
+ 			}
+ 		}
+ 		if (!reused && !herogpu_bo_create(&fBOs[i], in0)) {
+@@ -488,25 +622,55 @@ HeroGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
+ 		out[1] = fBOs[i].va;
+ 		out[2] = (uint64_t)fBOs[i].pages * 0x1000;
+ 		outCount = 3;
++		if (args->scalarOutputCount >= 4) {
++			if (fBOs[i].umap == NULL) {
++				fBOs[i].umap = herogpu_bo_memory(&fBOs[i])->createMappingInTask(fTask, 0,
++				    kIOMapAnywhere | kIOMapWriteCombineCache);
++			}
++			out[3] = fBOs[i].umap != NULL ? fBOs[i].umap->getAddress() : 0;
++			outCount = 4;
++		}
+ 		break;
+ 	}
+ 	case kHeroGPUFreeBO:
+ 		if (in0 == 0 || in0 > HEROGPU_MAX_BOS || !herogpu_bo_used(&fBOs[in0 - 1])) {
+ 			ret = kIOReturnBadArgument;
+ 		} else {
+-			struct herogpu_bo *bo = &fBOs[in0 - 1];
+-			uint64_t bytes = (uint64_t)bo->pages * 0x1000;
+-			if (bo->surface == NULL && bo->mem != NULL && fPool != NULL &&
+-			    bytes <= (16ull << 20) && fPoolCount < 96 &&
+-			    fPoolBytes + bytes <= (128ull << 20)) {
+-				fPool[fPoolCount++] = *bo;
+-				fPoolBytes += bytes;
+-				bzero(bo, sizeof(*bo));
+-			} else {
+-				herogpu_bo_free(bo);
++			recycleBO(&fBOs[in0 - 1]);
++		}
++		break;
++	case kHeroGPUFreeBatch: {
++		uint32_t n = args->structureInputSize / sizeof(uint32_t);
++		if (n > 64 || (args->structureInputSize & 3u) != 0 || (n > 0 && args->structureInput == NULL)) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		const uint32_t *handles = (const uint32_t *)args->structureInput;
++		for (uint32_t j = 0; j < n; j++) {
++			uint32_t h = handles[j];
++			if (h > 0 && h <= HEROGPU_MAX_BOS && herogpu_bo_used(&fBOs[h - 1])) {
++				recycleBO(&fBOs[h - 1]);
+ 			}
+ 		}
+ 		break;
++	}
++	case kHeroGPUStatusPage: {
++		if (gStatusMem == NULL) {
++			ret = kIOReturnUnsupported;
++			break;
++		}
++		if (fStatusMap == NULL) {
++			fStatusMap = gStatusMem->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
++		}
++		if (fStatusMap == NULL) {
++			ret = kIOReturnNoMemory;
++		} else {
++			out[0] = fStatusMap->getAddress();
++			out[1] = 0x7u; /* bit0: create+map, bit1: free_batch, bit2: js_external_flag */
++			outCount = 2;
++		}
++		break;
++	}
+ 	case kHeroGPUMapBO: {
+ 		struct herogpu_bo *bo = in0 && in0 <= HEROGPU_MAX_BOS ? &fBOs[in0 - 1] : NULL;
+ 		if (bo == NULL || !herogpu_bo_used(bo)) {
+@@ -573,10 +737,20 @@ HeroGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
+ 			char pname[32];
+ 			proc_selfname(pname, sizeof(pname));
+ 			fPinnedBig = true;
++			fPinnedCA = false;
+ 			if (strcmp(pname, "backboardd") == 0) {
++				fRenderThread = current_thread();
+ 				herolte_gpu_pin_render_big();
+ 				herolte_gpu_clear_repin();
+ 			}
++		} else if (fPinnedBig && !fPinnedCA && fRenderThread != THREAD_NULL &&
++		    current_thread() != fRenderThread) {
++			char pname[32];
++			proc_selfname(pname, sizeof(pname));
++			fPinnedCA = true;
++			if (strcmp(pname, "backboardd") == 0) {
++				herolte_gpu_pin_big_cpu(6, "backboardd ca");
++			}
+ 		}
+ 		uint32_t n = args->structureInputSize / 16u;
+ 		if (n > 64 || (args->structureInputSize & 15u) != 0 || (n > 0 && args->structureInput == NULL)) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 154033d..a226ecd 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -84,6 +84,9 @@ extern "C" void herolte_fb_primary(void);
+ extern "C" bool notefe_zc_flip(uint64_t pa, uint32_t bpr, uint32_t w, uint32_t h);
+ extern "C" void notefe_zc_off(void);
+ extern "C" bool notefe_zc_active(void);
++extern "C" uint32_t herolte_zc_active_pa(void);
++extern "C" void sweet_surface_use_inc(SweetSurface *s);
++extern "C" void sweet_surface_use_dec(SweetSurface *s);
+ 
+ /*
+  * (0425) backboardd's full-screen surfaces in memory the display can read: three 4 MiB slots after the default
+@@ -244,6 +247,11 @@ public:
+ 	bool          fDirty;
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+ 	bool          fPresentAsync;
++	bool          fZcUseTrack;      /* (0398) hold IOSurface useCount on scanning/queued ZC surfaces */
++	SweetSurface *fZcScanout;       /* surface currently scanned out by VGR0/G1 (0xb74) */
++	SweetSurface *fZcQueued;        /* surface queued in 0x74 waiting for next TE latch */
++	uint32_t      fZcScanoutPa;
++	uint32_t      fZcQueuedPa;
+ #endif
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+@@ -268,6 +276,9 @@ public:
+ 	    int32_t w, int32_t h);
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+ 	bool gpuPresent(SweetSurface *s, int32_t sx, int32_t sy, int32_t w, int32_t h);
++	void zcRetireLocked(void);
++	void zcTrackLocked(SweetSurface *s, uint32_t pa);
++	void zcReleaseAllLocked(void);
+ #endif
+ };
+ 
+@@ -555,8 +566,11 @@ AppleCLCD::start(IOService *provider)
+ 		if (!keep && mach_timer_coalescing_enabled) {
+ 			mach_timer_coalescing_enabled = FALSE;
+ 		}
+-		uint32_t told = 120;
++		uint32_t told = 60;
+ 		PE_parse_boot_argn("sweetfb_cahz", &told, sizeof(told));
++		uint32_t zc_use = 1;
++		PE_parse_boot_argn("herozc_use", &zc_use, sizeof(zc_use));
++		fZcUseTrack = zc_use != 0;
+ 		OSDictionary *refresh = (told >= 30 && told <= 240) ? OSDictionary::withCapacity(4) : NULL;
+ 		if (refresh != NULL) {
+ 			uint64_t interval = (1ULL << 32) / told, ticks = 0;
+@@ -844,12 +858,106 @@ AppleCLCD::presentThread(void *arg, __unused wait_result_t wr)
+ }
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++void
++AppleCLCD::zcRetireLocked(void)
++{
++	if (fZcQueued == NULL) {
++		return;
++	}
++	uint32_t cur = herolte_zc_active_pa();
++	if (cur != 0 && cur == fZcQueuedPa) {
++		if (fZcScanout != NULL) {
++			sweet_surface_use_dec(fZcScanout);
++			fZcScanout->release();
++		}
++		fZcScanout = fZcQueued;
++		fZcScanoutPa = fZcQueuedPa;
++		fZcQueued = NULL;
++		fZcQueuedPa = 0;
++	}
++}
++
++void
++AppleCLCD::zcTrackLocked(SweetSurface *s, uint32_t pa)
++{
++	if (!fZcUseTrack || s == NULL || pa == 0) {
++		return;
++	}
++	zcRetireLocked();
++	if (fZcScanout == s && fZcQueued == NULL) {
++		return;
++	}
++	if (fZcQueued == s) {
++		return;
++	}
++	if (fZcQueued != NULL) {
++		/* Previous queued surface was replaced before TE latched it. */
++		sweet_surface_use_dec(fZcQueued);
++		fZcQueued->release();
++		fZcQueued = NULL;
++		fZcQueuedPa = 0;
++	}
++	if (fZcScanout == s) {
++		return;
++	}
++	s->retain();
++	sweet_surface_use_inc(s);
++	if (fZcScanout == NULL) {
++		fZcScanout = s;
++		fZcScanoutPa = pa;
++	} else {
++		fZcQueued = s;
++		fZcQueuedPa = pa;
++	}
++}
++
++void
++AppleCLCD::zcReleaseAllLocked(void)
++{
++	if (fZcQueued != NULL) {
++		sweet_surface_use_dec(fZcQueued);
++		fZcQueued->release();
++		fZcQueued = NULL;
++		fZcQueuedPa = 0;
++	}
++	if (fZcScanout != NULL) {
++		sweet_surface_use_dec(fZcScanout);
++		fZcScanout->release();
++		fZcScanout = NULL;
++		fZcScanoutPa = 0;
++	}
++}
++#endif
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
+ 	uint64_t now = fb->fVsyncNext ? fb->fVsyncNext : mach_absolute_time();
+ 	uint64_t count = ++fb->fVsyncCount;
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	/* (0398) Calibrate DECON ticks/line here too (showFired is bypassed when fPresentAsync=1). */
++	if (fb->fDecon && fb->fLineTicks == 0 && count >= 180 && !fb->fPowerOff) {
++		uint32_t l0 = *(volatile uint32_t *)(fb->fDecon + 0x8c) & 0xffff;
++		if (l0 >= 1 && l0 < SWEET_FB_PANEL_LINES - 300) {
++			uint64_t t0 = mach_absolute_time();
++			uint32_t l1 = l0;
++			for (unsigned i = 0; i < 40 && l1 >= l0 && l1 < l0 + 200; i++) {
++				IODelay(50);
++				l1 = *(volatile uint32_t *)(fb->fDecon + 0x8c) & 0xffff;
++			}
++			if (l1 > l0 + 50 && l1 <= SWEET_FB_PANEL_LINES) {
++				uint32_t t = (uint32_t)((mach_absolute_time() - t0) / (l1 - l0));
++				if (t >= 60 && t <= 240) {
++					fb->fLineTicks = t;
++					IOLog("HEROLTE FB: DECON %u ticks/line (%u us active)\n",
++					    t, (unsigned)(t * SWEET_FB_PANEL_LINES / 26));
++				}
++			}
++		}
++	}
++#endif
+ 	uint64_t values[6] = {
+ 		(uint32_t)count, (uint32_t)(count >> 32),
+ 		(uint32_t)now, (uint32_t)(now >> 32),
+@@ -857,6 +965,13 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	};
+ 
+ 	IOLockLock(fb->fLock);
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	if (fb->fPowerOff) {
++		fb->zcReleaseAllLocked();
++	} else {
++		fb->zcRetireLocked();
++	}
++#endif
+ 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
+ 		IOMobileFramebufferUserClient *client =
+ 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+@@ -1394,6 +1509,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 			addr64_t pa = s->memory->getPhysicalSegment(s->offset, &seg, kIOMemoryMapperNone);
+ 			if (pa != 0 && seg >= (IOByteCount)s->bytesPerRow * (IOByteCount)h &&
+ 			    notefe_zc_flip(pa, s->bytesPerRow, (uint32_t)w, (uint32_t)h)) {
++				IOLockLock(fLock);
++				zcTrackLocked(s, (uint32_t)pa);
++				IOLockUnlock(fLock);
+ 				copied += (uint64_t)fWidth * fHeight * 4;
+ 				s->release();
+ 				continue;
+@@ -1401,12 +1519,18 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		if (src != 0 && bpe == 4 && fGpu && dx == 0 && dy == 0 &&
+ 		    w == (int32_t)fLogicalW && h == (int32_t)fLogicalH && gpuPresent(s, sx, sy, w, h)) {
++			IOLockLock(fLock);
++			zcReleaseAllLocked();
++			IOLockUnlock(fLock);
+ 			notefe_zc_off();
+ 			copied += (uint64_t)fWidth * fHeight * 4;
+ 			s->release();
+ 			continue;
+ 		}
+ 		if (src != 0 && bpe == 4) {
++			IOLockLock(fLock);
++			zcReleaseAllLocked();
++			IOLockUnlock(fLock);
+ 			notefe_zc_off();
+ 			herolte_fb_primary();   /* the CPU writes the first buffer: shown first (herofb2) */
+ 		}
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 456931a..9f40143 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -264,6 +264,31 @@ sweet_surface_port_in_task(SweetSurface *s, task_t task)
+ 	return name;
+ }
+ 
++extern "C" void sweet_surface_use_inc(SweetSurface *s);
++extern "C" void sweet_surface_use_dec(SweetSurface *s);
++
++extern "C" void
++sweet_surface_use_inc(SweetSurface *s)
++{
++	if (s != NULL && s->state != NULL) {
++		volatile SInt32 *u = (volatile SInt32 *)((uint8_t *)s->state->getBytesNoCopy() +
++		    SWEET_SURFACE_STATE_USECOUNT);
++		OSAddAtomic(1, &u[1]);
++	}
++}
++
++extern "C" void
++sweet_surface_use_dec(SweetSurface *s)
++{
++	if (s != NULL && s->state != NULL) {
++		volatile SInt32 *u = (volatile SInt32 *)((uint8_t *)s->state->getBytesNoCopy() +
++		    SWEET_SURFACE_STATE_USECOUNT);
++		if (u[1] > 0) {
++			OSAddAtomic(-1, &u[1]);
++		}
++	}
++}
++
+ static uint32_t
+ sweet_dict_u32(OSDictionary *dict, const char *key, uint32_t def)
+ {
