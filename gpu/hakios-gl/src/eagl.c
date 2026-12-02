@@ -62,6 +62,7 @@
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdarg.h>
@@ -255,12 +256,12 @@ struct image {
 #define IMAGE_MAX       4096
 #define IMAGE_INDEX_MAX 8192
 #define FBO_CACHE_MAX   4096
-#define PROG_U_MAX      512
+#define PROG_U_MAX      2048
 
 struct prog_uniform_cache {
 	GLint vmat_loc;         /* 0 unknown, -1 absent, >0 location + 1 */
 	GLint texmat0_loc;      /* 0 unknown, -1 absent, >0 location + 1 */
-	bool vmat_set, texmat0_set;
+	bool vmat_set, texmat0_set, pos_simple;
 	GLfloat vmat[16];
 	GLfloat texmat0[4];
 };
@@ -309,6 +310,8 @@ struct eagl {
 	GLfloat clear_color[4];
 	GLenum blend_src_rgb, blend_dst_rgb, blend_src_a, blend_dst_a;
 	uint32_t attrib_enabled_mask;
+	GLint unpack_row_length, unpack_alignment;
+	GLuint array_buffer, element_array_buffer;
 	struct prog_uniform_cache prog_u[PROG_U_MAX];
 	GLuint box;                     /* and one that makes a picture eight times smaller */
 	GLint box_matrix, box_places;
@@ -353,8 +356,12 @@ struct eagl {
 	unsigned most_calls, most_triangles;
 	const char *sources[256];       /* the text of the shaders being made, by name (modulo this) */
 	bool fragment[256];             /* ... and which of the two kinds each is */
+	bool vs_simple[256];            /* vertex shader uses only gl_Position = vertex_matrix * vertex_position */
+	uint64_t auto_sci_hits;
 	unsigned plain_said;
 };
+
+static int auto_scissor_on = 1;                 /* boot-arg glautosci=0 disables per-draw tight scissor */
 
 static unsigned trace_first, trace_last;        /* the frames whose calls are written down */
 static uint64_t trace_at;                       /* ... or the first frame from this time on (now_us()) */
@@ -575,10 +582,11 @@ summary(struct eagl *e)
 	say("hakios-gl: after %u frames: %llu calls, %llu draws and %llu triangles a frame on average; the most in one: "
 	    "%u calls, %u triangles; %llu us a frame, of which %llu handing the commands on, %llu waiting for the picture "
 	    "to be drawn and %llu copying it out, and before each %llu making textures of IOSurfaces; %u IOSurfaces were "
-	    "the textures' memory, %u had to be copied; %u shaders, %u programs; biggest texture %u x %u; %u errors\n",
+	    "the textures' memory, %u had to be copied; %u shaders, %u programs; biggest texture %u x %u; %u errors; auto-sci %llu/%llu\n",
 	    e->frames, e->all_calls / frames, e->all_draws / frames, e->all_triangles / frames, e->most_calls,
 	    e->most_triangles, e->frame_us / frames, e->flush_us / frames, e->wait_us / frames, e->readback_us / frames,
-	    e->attach_us / frames, e->shared, e->refused, e->shaders, e->programs, widest_texture, tallest_texture, e->errors);
+	    e->attach_us / frames, e->shared, e->refused, e->shaders, e->programs, widest_texture, tallest_texture, e->errors,
+	    e->auto_sci_hits, e->all_draws);
 	for (unsigned i = 0; i < sizeof(formats) / sizeof(formats[0]) && formats[i].count; i++) {
 		say("hakios-gl:   textures: %s %#x/%#x/%#x: %u times, up to %u x %u\n", formats[i].how, formats[i].internal,
 		    formats[i].format, formats[i].type, formats[i].count, formats[i].widest, formats[i].tallest);
@@ -752,7 +760,8 @@ surface_shared(struct eagl *e, struct image *image)
 	IOSurfaceRef surface = image->surface;
 
 	if (!share_surfaces || image->invert || image->alpha_first || image->type != GL_UNSIGNED_BYTE ||
-	    image->plane != 0 || (size_t)image->width != IOSurfaceGetWidth(surface) ||
+	    image->plane != 0 || (IOSurfaceGetBytesPerRow(surface) & 63) != 0 ||
+	    (size_t)image->width != IOSurfaceGetWidth(surface) ||
 	    (size_t)image->height != IOSurfaceGetHeight(surface)) {
 		e->refused++;
 		return false;
@@ -925,12 +934,10 @@ surface_to_texture(struct eagl *e, struct image *image)
 		uint8_t *pixels = malloc((size_t)image->width * (size_t)image->height * 4);
 
 		if (pixels != NULL && IOSurfaceLock(image->surface, kIOSurfaceLockReadOnly, NULL) == 0) {
-			GLint alignment = 4, row_length = 0;
+			GLint alignment = e->unpack_alignment, row_length = e->unpack_row_length;
 
 			deep_to_bgra(image->surface, pixels, image->width, image->height, image->invert);
 			IOSurfaceUnlock(image->surface, kIOSurfaceLockReadOnly, NULL);
-			glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
-			glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
 			glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 			glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 			glTexImage2D(GL_TEXTURE_2D, 0, (GLint)internal_format(GL_BGRA, GL_BGRA), image->width, image->height, 0, GL_BGRA,
@@ -980,8 +987,8 @@ surface_to_texture(struct eagl *e, struct image *image)
 		}
 		base = flipped;
 	}
-	glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
-	glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+	row_length = e->unpack_row_length;
+	alignment = e->unpack_alignment;
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(row / pixel));
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 	glTexImage2D(image->to, 0, (GLint)internal_format(image->internal, image->format), image->width, image->height, 0,
@@ -1508,7 +1515,7 @@ count_spans(struct eagl *e, GLenum mode, GLsizei count)
 
 /* Something is about to be drawn into the framebuffer that is bound. */
 static void
-drawing(struct eagl *e)
+drawing_box(struct eagl *e, const GLint *tight_box)
 {
 	struct image *image;
 
@@ -1518,17 +1525,14 @@ drawing(struct eagl *e)
 		/* (Galaxy S7 port) an icon's picture, or one of a wallpaper's size, is drawn: into what, and how */
 		static unsigned told, told_large;
 		struct image *into = e->colour != 0 ? image_of(e, e->colour) : NULL;
-		GLint viewport[4] = { 0, 0, 0, 0 }, scissor[4] = { 0, 0, 0, 0 };
 
 		if (image->width >= 900 ? told_large++ < 16 : told++ < 40) {
-			glGetIntegerv(GL_VIEWPORT, viewport);
-			glGetIntegerv(GL_SCISSOR_BOX, scissor);
 			say("hakios-gl: icon: texture %u (surface %u) drawn by program %u into framebuffer %u (texture %u%s%s, %d x %d), "
 			    "viewport %d,%d %dx%d, scissor %s %d,%d %dx%d, blend %s, frame %u\n", e->bound[0], IOSurfaceGetID(image->surface),
 			    e->program, e->framebuffer, e->colour, into != NULL ? ", surface " : "", into != NULL ? (into->target ? "target" :
-			    "shown") : "", into != NULL ? into->width : 0, into != NULL ? into->height : 0, viewport[0], viewport[1], viewport[2],
-			    viewport[3], glIsEnabled(GL_SCISSOR_TEST) ? "on" : "off", scissor[0], scissor[1], scissor[2], scissor[3],
-			    glIsEnabled(GL_BLEND) ? "on" : "off", e->frames + 1);
+			    "shown") : "", into != NULL ? into->width : 0, into != NULL ? into->height : 0, e->viewport[0], e->viewport[1],
+			    e->viewport[2], e->viewport[3], e->scissor_enabled ? "on" : "off", e->scissor_box[0], e->scissor_box[1],
+			    e->scissor_box[2], e->scissor_box[3], e->blend_enabled ? "on" : "off", e->frames + 1);
 		}
 	}
 	if (e->framebuffer != 0 && e->colour != 0 && (image = image_of(e, e->colour)) != NULL && image->target) {
@@ -1540,7 +1544,20 @@ drawing(struct eagl *e)
 			image->dirty_y1 = 0;
 		}
 		if (!image->dirty_full) {
-			if (!e->scissor_enabled) {
+			if (tight_box != NULL) {
+				GLint sx0 = tight_box[0], sy0 = tight_box[1];
+				GLint sx1 = tight_box[0] + tight_box[2], sy1 = tight_box[1] + tight_box[3];
+				if (sx0 < 0) sx0 = 0;
+				if (sy0 < 0) sy0 = 0;
+				if (sx1 > image->width) sx1 = image->width;
+				if (sy1 > image->height) sy1 = image->height;
+				if (sx1 > sx0 && sy1 > sy0) {
+					if (sx0 < image->dirty_x0) image->dirty_x0 = sx0;
+					if (sy0 < image->dirty_y0) image->dirty_y0 = sy0;
+					if (sx1 > image->dirty_x1) image->dirty_x1 = sx1;
+					if (sy1 > image->dirty_y1) image->dirty_y1 = sy1;
+				}
+			} else if (!e->scissor_enabled) {
 				image->dirty_full = true;
 			} else {
 				GLint sx0 = e->scissor_box[0], sy0 = e->scissor_box[1];
@@ -1563,12 +1580,18 @@ drawing(struct eagl *e)
 			e->line.into_display++;
 			if (!e->line.taken) {
 				e->line.taken = true;
-				e->line.boxed = glIsEnabled(GL_SCISSOR_TEST);
-				glGetIntegerv(GL_SCISSOR_BOX, e->line.box);
+				e->line.boxed = e->scissor_enabled;
+				memcpy(e->line.box, e->scissor_box, sizeof(e->line.box));
 				e->line.surface = IOSurfaceGetID(image->surface);
 			}
 		}
 	}
+}
+
+static void
+drawing(struct eagl *e)
+{
+	drawing_box(e, NULL);
 }
 
 /*
@@ -3849,6 +3872,42 @@ my_glUniform4fv(void *context, GLint location, GLsizei count, const GLfloat *val
 }
 
 static void
+my_glPixelStorei(void *context, GLenum pname, GLint param)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x620);
+	if (eagl_tracing) {
+		eagl_trace("glPixelStorei(%#x, %d)\n", pname, param);
+	}
+	if (pname == GL_UNPACK_ROW_LENGTH) {
+		e->unpack_row_length = param;
+	} else if (pname == GL_UNPACK_ALIGNMENT) {
+		e->unpack_alignment = param;
+	}
+	glPixelStorei(pname, param);
+	EAGL_LEAVE(e, 0x620);
+}
+
+static void
+my_glBindBuffer(void *context, GLenum target, GLuint buffer)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x1418);
+	if (eagl_tracing) {
+		eagl_trace("glBindBuffer(%#x, %u)\n", target, buffer);
+	}
+	if (target == 0x8892 /* GL_ARRAY_BUFFER */) {
+		e->array_buffer = buffer;
+	} else if (target == 0x8893 /* GL_ELEMENT_ARRAY_BUFFER */) {
+		e->element_array_buffer = buffer;
+	}
+	glBindBuffer(target, buffer);
+	EAGL_LEAVE(e, 0x1418);
+}
+
+static void
 my_glUniformMatrix4fv(void *context, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value)
 {
 	struct eagl *e = context;
@@ -3859,10 +3918,13 @@ my_glUniformMatrix4fv(void *context, GLint location, GLsizei count, GLboolean tr
 		eagl_trace_floats(value, 16);
 	}
 	e->matrix = value;
-	if (e->program < PROG_U_MAX && count == 1 && !transpose && value != NULL &&
-	    e->prog_u[e->program].vmat_loc == location + 1) {
-		memcpy(e->prog_u[e->program].vmat, value, sizeof(e->prog_u[e->program].vmat));
-		e->prog_u[e->program].vmat_set = true;
+	if (e->program < PROG_U_MAX && e->prog_u[e->program].vmat_loc == location + 1) {
+		if (count == 1 && !transpose && value != NULL) {
+			memcpy(e->prog_u[e->program].vmat, value, sizeof(e->prog_u[e->program].vmat));
+			e->prog_u[e->program].vmat_set = true;
+		} else {
+			e->prog_u[e->program].vmat_set = false;
+		}
 	}
 	glUniformMatrix4fv(location, count, transpose, value);
 	EAGL_LEAVE(e, 0x1368);
@@ -3888,15 +3950,146 @@ my_glVertexAttribPointer(void *context, GLuint index, GLint size, GLenum type, G
 	EAGL_LEAVE(e, 0x1000);
 }
 
+/*
+ * CoreAnimation leaves GL_SCISSOR_TEST off (or full-screen) when compositing small backdrop modules
+ * back into the 1242x2208 display surface after a backdrop blur breaks the FBO batch. On Mali-T880
+ * Panfrost, an unscissored draw expands batch->minx..maxx to the entire viewport, forcing hardware
+ * to preload and store all 10,764 tiles (22.6 MB) per module. Computing the exact screen-space bbox
+ * of simple 2D/3D vertex_matrix*vertex_position meshes and applying a conservative (+-2 px) scissor
+ * shrinks each batch extent to the touched tiles (pixel-exact, >2x faster on Control Center).
+ */
+static bool
+auto_scissor_compute(struct eagl *e, GLenum mode, GLint first, GLsizei count, GLenum itype, const void *indices,
+    GLint out_box[4])
+{
+	if (!auto_scissor_on || e->array_buffer != 0 || (itype != 0 && (e->element_array_buffer != 0 || indices == NULL))) {
+		return false;
+	}
+	if (e->viewport[2] <= 0 || e->viewport[3] <= 0 || (e->viewport[2] < 256 && e->viewport[3] < 256)) {
+		return false;
+	}
+	if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN) {
+		return false;
+	}
+	if (first < 0 || count <= 0 || count > 256) {
+		return false;
+	}
+	if (!(e->attrib_enabled_mask & 1u) || e->arrays[0].pointer == NULL || e->arrays[0].type != 0x1406 /* GL_FLOAT */ ||
+	    e->arrays[0].size < 2 || e->arrays[0].size > 4) {
+		return false;
+	}
+	const GLfloat *m = NULL;
+	if (e->program == 0) {
+		m = e->matrix;
+	} else if (e->program < PROG_U_MAX && e->prog_u[e->program].pos_simple && e->prog_u[e->program].vmat_set) {
+		m = e->prog_u[e->program].vmat;
+	}
+	if (m == NULL) {
+		return false;
+	}
+	GLint cur_x0 = e->viewport[0], cur_y0 = e->viewport[1];
+	GLint cur_x1 = cur_x0 + e->viewport[2], cur_y1 = cur_y0 + e->viewport[3];
+	if (e->scissor_enabled) {
+		if (e->scissor_box[0] > cur_x0) cur_x0 = e->scissor_box[0];
+		if (e->scissor_box[1] > cur_y0) cur_y0 = e->scissor_box[1];
+		if (e->scissor_box[0] + e->scissor_box[2] < cur_x1) cur_x1 = e->scissor_box[0] + e->scissor_box[2];
+		if (e->scissor_box[1] + e->scissor_box[3] < cur_y1) cur_y1 = e->scissor_box[1] + e->scissor_box[3];
+	}
+	if (cur_x1 <= cur_x0 || cur_y1 <= cur_y0) {
+		return false;
+	}
+	const uint8_t *base = (const uint8_t *)e->arrays[0].pointer;
+	GLint sz = e->arrays[0].size;
+	size_t stride = e->arrays[0].stride ? (size_t)e->arrays[0].stride : (size_t)(4 * sz);
+	float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
+	float vx0 = (float)e->viewport[0], vy0 = (float)e->viewport[1];
+	float vhw = 0.5f * (float)e->viewport[2], vhh = 0.5f * (float)e->viewport[3];
+
+	for (GLsizei i = 0; i < count; i++) {
+		uint32_t idx;
+		if (itype == 0) {
+			idx = (uint32_t)(first + i);
+		} else if (itype == 0x1403 /* GL_UNSIGNED_SHORT */) {
+			idx = ((const uint16_t *)indices)[i];
+		} else if (itype == GL_UNSIGNED_BYTE) {
+			idx = ((const uint8_t *)indices)[i];
+		} else if (itype == 0x1405 /* GL_UNSIGNED_INT */) {
+			idx = ((const uint32_t *)indices)[i];
+		} else {
+			return false;
+		}
+		float p[4] = { 0.f, 0.f, 0.f, 1.f };
+		memcpy(p, base + (size_t)idx * stride, (size_t)(4 * sz));
+		float cx = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12] * p[3];
+		float cy = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13] * p[3];
+		float cw = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15] * p[3];
+		if (!(cw > 1e-4f)) {
+			return false;
+		}
+		float invw = 1.0f / cw;
+		float sx = vx0 + (cx * invw + 1.0f) * vhw;
+		float sy = vy0 + (cy * invw + 1.0f) * vhh;
+		if (!isfinite(sx) || !isfinite(sy)) {
+			return false;
+		}
+		if (sx < minx) minx = sx;
+		if (sx > maxx) maxx = sx;
+		if (sy < miny) miny = sy;
+		if (sy > maxy) maxy = sy;
+	}
+	GLint tx0 = (GLint)floorf(minx) - 2;
+	GLint ty0 = (GLint)floorf(miny) - 2;
+	GLint tx1 = (GLint)ceilf(maxx) + 2;
+	GLint ty1 = (GLint)ceilf(maxy) + 2;
+	if (tx0 < cur_x0) tx0 = cur_x0;
+	if (ty0 < cur_y0) ty0 = cur_y0;
+	if (tx1 > cur_x1) tx1 = cur_x1;
+	if (ty1 > cur_y1) ty1 = cur_y1;
+	if (tx1 <= tx0 || ty1 <= ty0) {
+		return false;
+	}
+	int64_t new_area = (int64_t)(tx1 - tx0) * (int64_t)(ty1 - ty0);
+	int64_t cur_area = (int64_t)(cur_x1 - cur_x0) * (int64_t)(cur_y1 - cur_y0);
+	if (new_area * 4 >= cur_area * 3) {
+		return false;
+	}
+	out_box[0] = tx0;
+	out_box[1] = ty0;
+	out_box[2] = tx1 - tx0;
+	out_box[3] = ty1 - ty0;
+	return true;
+}
+
+static inline void
+auto_scissor_apply(struct eagl *e, const GLint box[4])
+{
+	if (!e->scissor_enabled) {
+		glEnable(GL_SCISSOR_TEST);
+	}
+	glScissor(box[0], box[1], box[2], box[3]);
+	e->auto_sci_hits++;
+}
+
+static inline void
+auto_scissor_restore(struct eagl *e)
+{
+	if (!e->scissor_enabled) {
+		glDisable(GL_SCISSOR_TEST);
+	}
+	glScissor(e->scissor_box[0], e->scissor_box[1], e->scissor_box[2], e->scissor_box[3]);
+}
+
 static void
 my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 {
 	struct eagl *e = context;
 	GLint enabled[4] = { 1, 1, 1, 1 };
-	bool plain;
+	GLint tight[4];
+	bool has_tight, plain;
 
 	EAGL_ENTER(e, 0x210);
-	drawing(e);
+	has_tight = auto_scissor_compute(e, mode, first, count, 0, NULL, tight);
+	drawing_box(e, has_tight ? tight : NULL);
 	count_spans(e, mode, count);
 	e->draws++;
 	e->triangles += triangles_of(mode, count);
@@ -3910,12 +4103,24 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 	if (skipping != 0 && skip_draw(e)) {
 		/* glskip=N: nothing is drawn, so that what this program puts there can be seen missing */
 	} else if (group_draw_begin(e, enabled)) {
+		if (has_tight) {
+			auto_scissor_apply(e, tight);
+		}
 		glDrawArrays(mode, first, count);
+		if (has_tight) {
+			auto_scissor_restore(e);
+		}
 		group_draw_end(e, enabled);
 	} else {
 		plain = plain_draw_begin(e, enabled);
 		if (plain || e->program != 0) {
+			if (has_tight) {
+				auto_scissor_apply(e, tight);
+			}
 			glDrawArrays(mode, first, count);
+			if (has_tight) {
+				auto_scissor_restore(e);
+			}
 		}
 		if (plain) {
 			plain_draw_end(e, enabled);
@@ -3935,10 +4140,12 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 {
 	struct eagl *e = context;
 	GLint enabled[4] = { 1, 1, 1, 1 };
-	bool plain;
+	GLint tight[4];
+	bool has_tight, plain;
 
 	EAGL_ENTER(e, 0x220);
-	drawing(e);
+	has_tight = auto_scissor_compute(e, mode, 0, count, type, indices, tight);
+	drawing_box(e, has_tight ? tight : NULL);
 	count_spans(e, mode, count);
 	e->draws++;
 	e->triangles += triangles_of(mode, count);
@@ -3952,12 +4159,24 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 	if (skipping != 0 && skip_draw(e)) {
 		/* glskip=N: see my_glDrawArrays */
 	} else if (group_draw_begin(e, enabled)) {
+		if (has_tight) {
+			auto_scissor_apply(e, tight);
+		}
 		glDrawElements(mode, count, type, indices);
+		if (has_tight) {
+			auto_scissor_restore(e);
+		}
 		group_draw_end(e, enabled);
 	} else {
 		plain = plain_draw_begin(e, enabled);
 		if (plain || e->program != 0) {
+			if (has_tight) {
+				auto_scissor_apply(e, tight);
+			}
 			glDrawElements(mode, count, type, indices);
+			if (has_tight) {
+				auto_scissor_restore(e);
+			}
 		}
 		if (plain) {
 			plain_draw_end(e, enabled);
@@ -4572,11 +4791,29 @@ my_glShaderSource(void *context, GLuint shader, GLsizei count, const GLchar *con
 		fetch = strstr(text, "gl_LastFragData") != NULL;
 		parts[2] = fetch ? fragment_fetch : fragment_plain;
 		parts[4] = fetch ? fragment_fetch_end : fragment_plain_end;
+		e->vs_simple[shader % 256] = false;
+	} else {
+		e->vs_simple[shader % 256] =
+		    strstr(text, "gl_Position = vertex_matrix * vertex_position;") != NULL &&
+		    strstr(text, "gl_PointSize") == NULL;
 	}
 	free((void *)e->sources[shader % 256]);
 	e->sources[shader % 256] = text;
 	glShaderSource(shader, 6, (const GLchar *const[6]){ parts[0], parts[5], parts[1], parts[2], parts[3], parts[4] }, NULL);
 	EAGL_LEAVE(e, 0x12a0);
+}
+
+static void
+my_glAttachShader(void *context, GLuint program, GLuint shader)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x12b8);
+	if (program < PROG_U_MAX && !e->fragment[shader % 256]) {
+		e->prog_u[program].pos_simple = e->vs_simple[shader % 256];
+	}
+	glAttachShader(program, shader);
+	EAGL_LEAVE(e, 0x12b8);
 }
 
 static void
@@ -4622,7 +4859,9 @@ my_glLinkProgram(void *context, GLuint program)
 
 	EAGL_ENTER(e, 0x12c0);
 	if (program < PROG_U_MAX) {
+		bool simple = e->prog_u[program].pos_simple;
 		memset(&e->prog_u[program], 0, sizeof(e->prog_u[program]));
+		e->prog_u[program].pos_simple = simple;
 	}
 	glLinkProgram(program);
 	glGetProgramiv(program, GL_LINK_STATUS, &good);
@@ -4689,6 +4928,7 @@ my_initWithAPI(id self, SEL selector, unsigned long api, id properties)
 	e->scissor_box[2] = e->scissor_box[3] = 16;
 	e->blend_src_rgb = e->blend_src_a = GL_ONE;
 	e->blend_dst_rgb = e->blend_dst_a = 0;
+	e->unpack_alignment = 4;
 	e->table[0] = e;
 	eagl_fill_table(e->table);
 	contexts[place] = e;
@@ -5165,6 +5405,7 @@ install(void)
 		}
 		share_surfaces = strstr(arguments, "glcopy=1") == NULL;
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
+		auto_scissor_on = strstr(arguments, "glautosci=0") == NULL;
 		sync_frames = strstr(arguments, "glsync=1") != NULL;
 		sync_display_targets = strstr(arguments, "glsyncbo=1") != NULL;
 		check_errors = strstr(arguments, "glerrors=1") != NULL;
