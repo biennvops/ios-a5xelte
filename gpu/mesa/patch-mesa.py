@@ -104,6 +104,9 @@ edit('src/gallium/frontends/osmesa/osmesa.c',
      "      ? API_OPENGL_CORE : API_OPENGL_COMPAT;\n"
      "   if (profile == 0x36) /* GLES context: major 1 = ES1, else ES2/ES3 */\n"
      "      attribs.profile = (version_major == 1) ? API_OPENGLES : API_OPENGLES2;\n")
+edit('src/gallium/frontends/osmesa/osmesa.c',
+     "   attribs.flags = 0;  /* ST_CONTEXT_FLAG_x */\n",
+     "   attribs.flags = (profile == 0x36 && !getenv(\"HERO_ERRORS\")) ? ST_CONTEXT_FLAG_NO_ERROR : 0;\n")
 
 edit('src/gallium/frontends/osmesa/osmesa.c',
      '#include "state_tracker/st_context.h"\n',
@@ -194,6 +197,106 @@ edit('src/gallium/drivers/panfrost/pan_bo.c',
      "         size = util_next_power_of_two(size);\n"
      "      else if (size <= 4194304)\n"
      "         size = ALIGN_POT(size, 262144);\n"
+     "   }\n")
+
+edit('src/gallium/drivers/panfrost/pan_bo.c',
+     "      if (!pan_kmod_bo_make_unevictable(entry->kmod_bo)) {\n",
+     "      if (panfrost_bo_size(entry) > 65536 && !pan_kmod_bo_make_unevictable(entry->kmod_bo)) {\n")
+edit('src/gallium/drivers/panfrost/pan_bo.c',
+     "   pan_kmod_bo_make_evictable(bo->kmod_bo);\n"
+     "\n"
+     "   /* Add us to the bucket */\n"
+     "   list_addtail(&bo->bucket_link, bucket);\n"
+     "\n"
+     "   /* Add us to the LRU list and update the last_used field. */\n"
+     "   list_addtail(&bo->lru_link, &dev->bo_cache.lru);\n"
+     "   clock_gettime(CLOCK_MONOTONIC, &time);\n"
+     "   bo->last_used = time.tv_sec;\n",
+     "   if (panfrost_bo_size(bo) > 65536)\n"
+     "      pan_kmod_bo_make_evictable(bo->kmod_bo);\n"
+     "\n"
+     "   /* Add us to the bucket */\n"
+     "   list_addtail(&bo->bucket_link, bucket);\n"
+     "\n"
+     "   /* Add us to the LRU list and update the last_used field. */\n"
+     "   list_addtail(&bo->lru_link, &dev->bo_cache.lru);\n"
+     "   static unsigned put_tick;\n"
+     "   static time_t cached_sec;\n"
+     "   if ((put_tick++ & 31u) == 0 || cached_sec == 0) {\n"
+     "      clock_gettime(CLOCK_MONOTONIC, &time);\n"
+     "      cached_sec = time.tv_sec;\n"
+     "   }\n"
+     "   bo->last_used = cached_sec;\n")
+edit('src/gallium/drivers/panfrost/pan_bo.c',
+     "      /* When the reference count goes to zero, we need to cleanup */\n"
+     "      panfrost_bo_munmap(bo);\n",
+     "      /* On Apple/HeroGPU herodrm_munmap is a no-op; keep ptr.cpu alive across BO cache reuse. */\n"
+     "#ifndef __APPLE__\n"
+     "      panfrost_bo_munmap(bo);\n"
+     "#endif\n")
+
+# Defer panfrost_update_shader_variant from bind_vs/fs_state until draw time:
+# cuts 4-5x variant lookups + mutex locks per glUseProgram to 2x and prevents bogus
+# cross-program (old_FS, new_VS) variant compiles.
+edit('src/gallium/drivers/panfrost/pan_shader.c',
+     "   ctx->uncompiled[type] = hwcso;\n"
+     "   ctx->prog[type] = NULL;\n"
+     "\n"
+     "   ctx->dirty |= PAN_DIRTY_TLS_SIZE;\n"
+     "   ctx->dirty_shader[type] |= PAN_DIRTY_STAGE_SHADER;\n"
+     "\n"
+     "   if (hwcso)\n"
+     "      panfrost_update_shader_variant(ctx, type);\n"
+     "}\n",
+     "   ctx->uncompiled[type] = hwcso;\n"
+     "   ctx->prog[PIPE_SHADER_VERTEX] = NULL;\n"
+     "   ctx->prog[PIPE_SHADER_FRAGMENT] = NULL;\n"
+     "\n"
+     "   ctx->dirty |= PAN_DIRTY_TLS_SIZE;\n"
+     "   ctx->dirty_shader[type] |= PAN_DIRTY_STAGE_SHADER;\n"
+     "}\n")
+edit('src/gallium/drivers/panfrost/pan_shader.c',
+     "static void\n"
+     "panfrost_bind_vs_state(struct pipe_context *pctx, void *hwcso)\n"
+     "{\n"
+     "   panfrost_bind_shader_state(pctx, hwcso, PIPE_SHADER_VERTEX);\n"
+     "\n"
+     "   /* Fragment shaders are linked with vertex shaders */\n"
+     "   struct panfrost_context *ctx = pan_context(pctx);\n"
+     "   panfrost_update_shader_variant(ctx, PIPE_SHADER_FRAGMENT);\n"
+     "}\n"
+     "\n"
+     "static void\n"
+     "panfrost_bind_fs_state(struct pipe_context *pctx, void *hwcso)\n"
+     "{\n"
+     "   panfrost_bind_shader_state(pctx, hwcso, PIPE_SHADER_FRAGMENT);\n"
+     "\n"
+     "   /* Vertex shaders are linked with fragment shaders */\n"
+     "   struct panfrost_context *ctx = pan_context(pctx);\n"
+     "   panfrost_update_shader_variant(ctx, PIPE_SHADER_VERTEX);\n"
+     "}\n",
+     "static void\n"
+     "panfrost_bind_vs_state(struct pipe_context *pctx, void *hwcso)\n"
+     "{\n"
+     "   panfrost_bind_shader_state(pctx, hwcso, PIPE_SHADER_VERTEX);\n"
+     "}\n"
+     "\n"
+     "static void\n"
+     "panfrost_bind_fs_state(struct pipe_context *pctx, void *hwcso)\n"
+     "{\n"
+     "   panfrost_bind_shader_state(pctx, hwcso, PIPE_SHADER_FRAGMENT);\n"
+     "}\n")
+edit('src/gallium/drivers/panfrost/pan_cmdstream.c',
+     "   if ((ctx->dirty & PAN_DIRTY_RASTERIZER) ||\n"
+     "       (prev_prim != new_prim)) {\n"
+     "      panfrost_update_shader_variant(ctx, PIPE_SHADER_FRAGMENT);\n"
+     "   }\n",
+     "   if (!ctx->prog[PIPE_SHADER_VERTEX])\n"
+     "      panfrost_update_shader_variant(ctx, PIPE_SHADER_VERTEX);\n"
+     "   if (!ctx->prog[PIPE_SHADER_FRAGMENT] ||\n"
+     "       (ctx->dirty & PAN_DIRTY_RASTERIZER) ||\n"
+     "       (prev_prim != new_prim)) {\n"
+     "      panfrost_update_shader_variant(ctx, PIPE_SHADER_FRAGMENT);\n"
      "   }\n")
 
 # The OSMesaSweet* entry points the EAGL shim uses (GPU blit into IOSurfaces).
