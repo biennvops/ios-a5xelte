@@ -276,9 +276,9 @@ struct eagl {
 	GLuint vibrant, masking;        /* two more: what a colour matrix does to what is behind, and to the layer */
 	int blended;                    /* blending is off for such a draw, to be put back after it */
 	bool no_vibrant;                /* the first of the two could not be made */
-	GLint vibrant_matrix, vibrant_colours, vibrant_sover, masking_matrix, masking_colours;
+	GLint vibrant_matrix, vibrant_colours, masking_matrix, masking_colours;
 	GLuint vibrant_copy, backdrop;  /* (Galaxy S7 port) "vcm" from a copy of what is behind: see vibrant_copy_fragment */
-	GLint vibrant_copy_matrix, vibrant_copy_colours, vibrant_copy_origin, vibrant_copy_sover;
+	GLint vibrant_copy_matrix, vibrant_copy_colours, vibrant_copy_origin;
 	bool backdrop_bound;            /* the copy is on unit BACKDROP_UNIT until plain_draw_end() */
 	GLbitfield unclear;             /* a glClear put off until the next draw (clear_now()), and what it was to be made with */
 	GLint unclear_box[4];
@@ -288,18 +288,16 @@ struct eagl {
 	unsigned active_vibrant_groups; /* count of textures currently in GROUP_VIBRANT state (O(1) fast path) */
 	GLuint group_cover, group_over, group_flat;     /* ... and our programs for them */
 	bool group_failed;
-	GLint group_cover_matrix, group_cover_texmat, group_over_matrix, group_over_texmat, group_over_colours, group_over_sover;
+	GLint group_cover_matrix, group_cover_texmat, group_over_matrix, group_over_texmat, group_over_colours;
 	GLint group_flat_matrix, group_flat_colour;
 	GLboolean group_blend;          /* the blending a draw of those had, to be put back after it */
 	GLint group_blend_func[4];
-	/* Shadowed GL state (eliminates glGet* / glIsEnabled stalls & redundant state churn; glthread-friendly) */
+	/* Shadowed GL state (read-only cache to avoid glGet / glIsEnabled stalls; all GL calls still forwarded) */
 	bool blend_enabled, scissor_enabled;
 	GLint scissor_box[4], viewport[4];
 	GLfloat clear_color[4];
 	GLenum blend_src_rgb, blend_dst_rgb, blend_src_a, blend_dst_a;
 	uint32_t attrib_enabled_mask;
-	GLfloat matrix_buf[16];
-	bool matrix_valid;
 	GLuint box;                     /* and one that makes a picture eight times smaller */
 	GLint box_matrix, box_places;
 	GLuint blur4;                   /* and for the four samples of a shadow's blur (blur4_fragment) */
@@ -2092,7 +2090,6 @@ static const char vibrant_fragment[] =
     "#extension GL_EXT_shader_framebuffer_fetch : require\n"
     "uniform lowp sampler2D texture0;\n"
     "uniform mediump vec4 colours[5];\n"
-    "uniform lowp float source_over;\n"
     "in lowp vec4 color;\n"
     "in highp vec2 texcoord;\n"
     "layout(location = 0) inout highp vec4 result;\n"
@@ -2101,14 +2098,10 @@ static const char vibrant_fragment[] =
     "  mediump vec4 behind = result, s = behind;\n"
     "  s.rgb = s.rgb / max(s.a, .005);\n"
     "  s = s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4];\n"
-    "  mediump float sa = clamp(s.a, 0., 1.);\n"
-    "  mediump vec3 srgb = clamp(s.rgb * s.a, 0., 1.);\n"
-    "  if (source_over > 0.5) {\n"
-    "    mediump vec4 src = vec4(srgb, sa) * layer.a;\n"
-    "    result = src + behind * (1. - src.a);\n"
-    "  } else {\n"
-    "    result = mix(behind, vec4(srgb, sa), layer.a);\n"
-    "  }\n"
+    "  s.a = clamp(s.a, 0., 1.);\n"
+    "  mediump float a = s.a * layer.a;\n"
+    "  s.rgb = clamp(s.rgb, 0., 1.);\n"
+    "  result = vec4(s.rgb * a, a) + behind * (1. - a);\n"
     "}\n";
 /*
  * Galaxy S7 port: with boot-arg glfetch=0, which keeps EXT_shader_framebuffer_fetch from CoreAnimation,
@@ -2123,7 +2116,6 @@ static const char vibrant_copy_fragment[] =
     "uniform mediump sampler2D backdrop;\n"
     "uniform mediump vec4 colours[5];\n"
     "uniform highp vec2 origin;\n"
-    "uniform lowp float source_over;\n"
     "in lowp vec4 color;\n"
     "in highp vec2 texcoord;\n"
     "out highp vec4 result;\n"
@@ -2132,14 +2124,10 @@ static const char vibrant_copy_fragment[] =
     "  mediump vec4 behind = texelFetch(backdrop, ivec2(gl_FragCoord.xy - origin), 0), s = behind;\n"
     "  s.rgb = s.rgb / max(s.a, .005);\n"
     "  s = s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4];\n"
-    "  mediump float sa = clamp(s.a, 0., 1.);\n"
-    "  mediump vec3 srgb = clamp(s.rgb * s.a, 0., 1.);\n"
-    "  if (source_over > 0.5) {\n"
-    "    mediump vec4 src = vec4(srgb, sa) * layer.a;\n"
-    "    result = src + behind * (1. - src.a);\n"
-    "  } else {\n"
-    "    result = mix(behind, vec4(srgb, sa), layer.a);\n"
-    "  }\n"
+    "  s.a = clamp(s.a, 0., 1.);\n"
+    "  mediump float a = s.a * layer.a;\n"
+    "  s.rgb = clamp(s.rgb, 0., 1.);\n"
+    "  result = vec4(s.rgb * a, a) + behind * (1. - a);\n"
     "}\n";
 static const char masking_fragment[] =
     "#version 300 es\n"
@@ -2855,7 +2843,7 @@ vblur_draw_begin(struct eagl *e, struct vblur_chain *chain, GLint enabled[4])
 		e->vblur_paint = glGetUniformLocation(e->vblur, "paint");
 	}
 	glUseProgram(e->vblur);
-	glUniformMatrix4fv(e->vblur_matrix, 1, 0, e->matrix_valid ? e->matrix_buf : identity);
+	glUniformMatrix4fv(e->vblur_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
 	glUniform1f(e->vblur_radius, function_values[FUNCTION_VARIABLE_BLUR][0]);
 	glUniform1i(e->vblur_levels, levels);
 	glUniform1f(e->vblur_normalize, function_values[FUNCTION_VARIABLE_BLUR][1]);
@@ -2952,7 +2940,6 @@ static const char group_over_fragment[] =
     "uniform lowp sampler2D texture0;\n"
     "uniform highp vec4 texmat;\n"
     "uniform mediump vec4 colours[5];\n"
-    "uniform lowp float source_over;\n"
     "in lowp vec4 color;\n"
     "in highp vec2 texcoord;\n"
     "layout(location = 0) inout highp vec4 result;\n"
@@ -2961,14 +2948,10 @@ static const char group_over_fragment[] =
     "  mediump vec4 behind = result, s = behind;\n"
     "  s.rgb = s.rgb / max(s.a, .005);\n"
     "  s = s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4];\n"
-    "  mediump float sa = clamp(s.a, 0., 1.);\n"
-    "  mediump vec3 srgb = clamp(s.rgb * s.a, 0., 1.);\n"
-    "  if (source_over > 0.5) {\n"
-    "    mediump vec4 src = vec4(srgb, sa) * layer.a;\n"
-    "    result = src + behind * (1. - src.a);\n"
-    "  } else {\n"
-    "    result = mix(behind, vec4(srgb, sa), layer.a);\n"
-    "  }\n"
+    "  s.a = clamp(s.a, 0., 1.);\n"
+    "  mediump float a = s.a * layer.a;\n"
+    "  s.rgb = clamp(s.rgb, 0., 1.);\n"
+    "  result = vec4(s.rgb * a, a) + behind * (1. - a);\n"
     "}\n";
 static const char group_flat_fragment[] =
     "#version 300 es\n"
@@ -3026,7 +3009,6 @@ group_programs(struct eagl *e)
 	e->group_over_matrix = glGetUniformLocation(e->group_over, "vertex_matrix");
 	e->group_over_texmat = glGetUniformLocation(e->group_over, "texmat");
 	e->group_over_colours = glGetUniformLocation(e->group_over, "colours");
-	e->group_over_sover = glGetUniformLocation(e->group_over, "source_over");
 	e->group_flat_matrix = glGetUniformLocation(e->group_flat, "vertex_matrix");
 	e->group_flat_colour = glGetUniformLocation(e->group_flat, "flat_colour");
 	return !e->group_failed;
@@ -3186,7 +3168,7 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 		}
 		texmat[0] = 1.f / (GLfloat)(width > 0 ? width : 1);
 		texmat[1] = 1.f / (GLfloat)(height > 0 ? height : 1);
-		memcpy(matrix, e->matrix_valid ? e->matrix_buf : identity, sizeof(matrix));
+		memcpy(matrix, e->matrix != NULL ? e->matrix : identity, sizeof(matrix));
 		colours = function_values[function];
 		cover = true;
 	} else if (e->program != 0 && e->bound[0] != 0 && e->bound[0] != e->colour && (from = group_of(e, e->bound[0])) != NULL &&
@@ -3251,7 +3233,6 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 		glUniformMatrix4fv(e->group_over_matrix, 1, 0, matrix);
 		glUniform4fv(e->group_over_texmat, 1, texmat);
 		glUniform4fv(e->group_over_colours, 5, colours);
-		glUniform1f(e->group_over_sover, e->blend_enabled ? 1.0f : 0.0f);
 		if (e->blend_enabled) {
 			glDisable(GL_BLEND);            /* (the program blends) */
 		}
@@ -3351,7 +3332,6 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 			e->vibrant_copy_matrix = glGetUniformLocation(e->vibrant_copy, "vertex_matrix");
 			e->vibrant_copy_colours = glGetUniformLocation(e->vibrant_copy, "colours");
 			e->vibrant_copy_origin = glGetUniformLocation(e->vibrant_copy, "origin");
-			e->vibrant_copy_sover = glGetUniformLocation(e->vibrant_copy, "source_over");
 			glUseProgram(e->vibrant_copy);
 			glUniform1i(glGetUniformLocation(e->vibrant_copy, "backdrop"), BACKDROP_UNIT);
 			glGenTextures(1, &e->backdrop);
@@ -3382,10 +3362,9 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		e->backdrop_bound = true;
 		census_draw(e, function, CENSUS_VIBRANT);
 		glUseProgram(e->vibrant_copy);
-		glUniformMatrix4fv(e->vibrant_copy_matrix, 1, 0, e->matrix_valid ? e->matrix_buf : identity);
+		glUniformMatrix4fv(e->vibrant_copy_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
 		glUniform4fv(e->vibrant_copy_colours, 5, function_values[function]);
 		glUniform2f(e->vibrant_copy_origin, (GLfloat)box[0], (GLfloat)box[1]);
-		glUniform1f(e->vibrant_copy_sover, e->blend_enabled ? 1.0f : 0.0f);
 		if (e->blend_enabled) {
 			e->blended = 1;                 /* the program has blended already */
 			glDisable(GL_BLEND);
@@ -3410,7 +3389,6 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 			e->no_vibrant = !good;                  /* (a library without the extension: Mesa's software one) */
 			e->vibrant_matrix = glGetUniformLocation(e->vibrant, "vertex_matrix");
 			e->vibrant_colours = glGetUniformLocation(e->vibrant, "colours");
-			e->vibrant_sover = glGetUniformLocation(e->vibrant, "source_over");
 		} else if (!vibrant && e->masking == 0) {
 			e->masking = plain_program(masking_fragment, "a colour matrix over premultiplied pixels");
 			e->masking_matrix = glGetUniformLocation(e->masking, "vertex_matrix");
@@ -3423,14 +3401,11 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		census_draw(e, function, vibrant ? CENSUS_VIBRANT : CENSUS_MASKING);
 		program = vibrant ? e->vibrant : e->masking;
 		glUseProgram(program);
-		glUniformMatrix4fv(vibrant ? e->vibrant_matrix : e->masking_matrix, 1, 0, e->matrix_valid ? e->matrix_buf : identity);
+		glUniformMatrix4fv(vibrant ? e->vibrant_matrix : e->masking_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
 		glUniform4fv(vibrant ? e->vibrant_colours : e->masking_colours, 5, function_values[function]);
-		if (vibrant) {
-			glUniform1f(e->vibrant_sover, e->blend_enabled ? 1.0f : 0.0f);
-			if (e->blend_enabled) {
-				e->blended = 1;                 /* the program has blended already */
-				glDisable(GL_BLEND);
-			}
+		if (vibrant && e->blend_enabled) {
+			e->blended = 1;                 /* the program has blended already */
+			glDisable(GL_BLEND);
 		}
 		for (GLuint i = 0; i < 3; i++) {
 			enabled[i] = (e->attrib_enabled_mask >> i) & 1u;
@@ -3456,7 +3431,7 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		}
 		census_draw(e, function, CENSUS_BLUR4);
 		glUseProgram(e->blur4);
-		glUniformMatrix4fv(e->blur4_matrix, 1, 0, e->matrix_valid ? e->matrix_buf : identity);
+		glUniformMatrix4fv(e->blur4_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
 		glUniform2fv(e->blur4_places, 4, function_values[function]);
 		for (GLuint i = 0; i < 3; i++) {
 			enabled[i] = (e->attrib_enabled_mask >> i) & 1u;
@@ -3474,7 +3449,7 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		}
 		census_draw(e, function, CENSUS_BOX);
 		glUseProgram(e->box);
-		glUniformMatrix4fv(e->box_matrix, 1, 0, e->matrix_valid ? e->matrix_buf : identity);
+		glUniformMatrix4fv(e->box_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
 		glUniform2fv(e->box_places, 4, function_values[function]);
 		for (GLuint i = 0; i < 3; i++) {
 			enabled[i] = (e->attrib_enabled_mask >> i) & 1u;
@@ -3512,7 +3487,7 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 	}
 	census_draw(e, function, rows == 1 ? CENSUS_TABLE : CENSUS_PLAIN);
 	glUseProgram(program);
-	glUniformMatrix4fv(program == e->plain ? e->plain_matrix : e->lookup_matrix, 1, 0, e->matrix_valid ? e->matrix_buf : identity);
+	glUniformMatrix4fv(program == e->plain ? e->plain_matrix : e->lookup_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
 	if (program == e->plain) {
 		glUniform1f(e->plain_textured, e->bound[0] != 0 ? 1 : 0);
 	}
@@ -3769,10 +3744,6 @@ my_glUniformMatrix4fv(void *context, GLint location, GLsizei count, GLboolean tr
 		eagl_trace_floats(value, 16);
 	}
 	e->matrix = value;
-	if (value != NULL && count >= 1) {
-		memcpy(e->matrix_buf, value, sizeof(e->matrix_buf));
-		e->matrix_valid = true;
-	}
 	glUniformMatrix4fv(location, count, transpose, value);
 	EAGL_LEAVE(e, 0x1368);
 }
