@@ -2137,8 +2137,8 @@ static const char masking_fragment[] =
     "in highp vec2 texcoord;\n"
     "out lowp vec4 result;\n"
     "void main() {\n"
-    "  mediump vec4 s = color * texture(texture0, texcoord / vec2(textureSize(texture0, 0)));\n"
-    "  result = clamp(s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4], 0., 1.);\n"
+    "  mediump vec4 s = texture(texture0, texcoord / vec2(textureSize(texture0, 0)));\n"
+    "  result = color * clamp(s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4], 0., 1.);\n"
     "}\n";
 
 /*
@@ -3398,6 +3398,25 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 			census_draw(e, function, CENSUS_NOT_DRAWN);     /* better nothing than the mask as a picture */
 			return false;
 		}
+		if (!vibrant) {
+			static GLfloat last_c4p[20];
+			static unsigned c4p_logged;
+			if (c4p_logged < 8 && (c4p_logged == 0 || memcmp(last_c4p, function_values[function], sizeof(last_c4p)) != 0)) {
+				const GLfloat *m = function_values[function];
+				memcpy(last_c4p, m, sizeof(last_c4p));
+				c4p_logged++;
+				GLuint t0 = e->bound[0];
+				GLint tw = t0 < IMAGE_INDEX_MAX ? e->tex_w[t0] : 0;
+				GLint th = t0 < IMAGE_INDEX_MAX ? e->tex_h[t0] : 0;
+				say("hakios-gl: c4p #%u tex=%u(%dx%d) fb=%u vp=%dx%d blend=%d(%#x,%#x) "
+				    "c0=[%.2g %.2g %.2g %.2g] c1=[%.2g %.2g %.2g %.2g] c2=[%.2g %.2g %.2g %.2g] "
+				    "c3=[%.2g %.2g %.2g %.2g] c4=[%.2g %.2g %.2g %.2g]\n",
+				    c4p_logged, t0, tw, th, e->framebuffer, e->viewport[2], e->viewport[3],
+				    e->blend_enabled, e->blend_src_rgb, e->blend_dst_rgb,
+				    m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11],
+				    m[12], m[13], m[14], m[15], m[16], m[17], m[18], m[19]);
+			}
+		}
 		census_draw(e, function, vibrant ? CENSUS_VIBRANT : CENSUS_MASKING);
 		program = vibrant ? e->vibrant : e->masking;
 		glUseProgram(program);
@@ -3885,16 +3904,29 @@ my_glFlush(void *context)
 	EAGL_LEAVE(e, 0x2d8);
 }
 
-/* APPLE_fence: wait for one object to be done with. Everything is done with after glFinish. */
+/* APPLE_fence: wait for one object to be done with. GPU-only textures are ordered by Mali's FIFO without stalling the CPU. */
 static void
 my_glFinishObjectAPPLE(void *context, GLenum object, GLint name)
 {
 	struct eagl *e = context;
+	static unsigned finish_logged;
 
-	(void)object;
-	(void)name;
 	EAGL_ENTER(e, 0xeb8);
 	clear_now(e);
+	if (finish_logged < 8) {
+		struct image *img = (object == GL_TEXTURE && name > 0) ? image_of(e, (GLuint)name) : NULL;
+		say("hakios-gl: glFinishObjectAPPLE(%#x, %d) target=%d drawn=%d\n",
+		    object, name, img != NULL && img->target, img != NULL && img->drawn);
+		finish_logged++;
+	}
+	if (object == GL_TEXTURE && name > 0) {
+		struct image *img = image_of(e, (GLuint)name);
+		if (img == NULL || !img->target) {
+			glFlush();
+			EAGL_LEAVE(e, 0xeb8);
+			return;
+		}
+	}
 	glFinish();
 	frame_end(e, true);
 	EAGL_LEAVE(e, 0xeb8);

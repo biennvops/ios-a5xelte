@@ -443,12 +443,13 @@ my_wallpaper_effect_cfg(id self, SEL cmd)
    long style = ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("wallpaperStyle"));
    BOOL needs_blur = style > 2 && ((BOOL (*)(id, SEL, long))objc_msgSend)(self, sel_registerName("_needsBlurViewForStyle:"), style);
    long ube_style = needs_blur ? blur_style_for_wallpaper(style) : -1;
-   if (blur_view) {
+   Class fake = objc_getClass("PBUIFakeBlurView");
+   if (blur_view && fake && ((BOOL (*)(id, SEL, Class))objc_msgSend)(blur_view, sel_registerName("isKindOfClass:"), fake)) {
       ((void (*)(id, SEL, BOOL))objc_msgSend)(blur_view, sel_registerName("setHidden:"), YES);
       ((void (*)(id, SEL, double))objc_msgSend)(blur_view, sel_registerName("setAlpha:"), 0.0);
    }
    id tblur = send0(self, "transitionBlurView");
-   if (tblur) {
+   if (tblur && fake && ((BOOL (*)(id, SEL, Class))objc_msgSend)(tblur, sel_registerName("isKindOfClass:"), fake)) {
       ((void (*)(id, SEL, BOOL))objc_msgSend)(tblur, sel_registerName("setHidden:"), YES);
       ((void (*)(id, SEL, double))objc_msgSend)(tblur, sel_registerName("setAlpha:"), 0.0);
    }
