@@ -56,6 +56,9 @@ OSMesaSweetActive(void)
 GLAPI void GLAPIENTRY
 OSMesaSweetForgetSurface(uint32_t surface_id)
 {
+   OSMesaContext osmesa = OSMesaGetCurrentContext();
+   if (osmesa && osmesa->st && osmesa->st->ctx)
+      _mesa_glthread_finish(osmesa->st->ctx);
    hero_hw_surface_forget(surface_id);
 }
 

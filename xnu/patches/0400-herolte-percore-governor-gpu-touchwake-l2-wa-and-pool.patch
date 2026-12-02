@@ -1,0 +1,236 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index fab5b12..9faaab9 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -375,12 +375,16 @@ static uint32_t hg_affinity = 1;
+  */
+ static uint32_t hg_flush_mode = 3;      /* 3: JS1 END_FLUSH_CLEAN + HW flush reduction (1 = full clean+inv) */
+ static uint32_t hg_pipe_on = 2;         /* 0398: 2 = continuous JS_HEAD_NEXT dual-slot, 1 = 0378 pair, 0 = serial */
+-static uint32_t hg_l2_opt = 0;          /* 0398: 1 = L2-retaining END_FLUSH_CLEAN on intermediate GPU-only JS0 */
++static uint32_t hg_l2_opt = 0;          /* 0398/0400: 0=clean+inv, 1=clean-only, 2=no-flush on internal JS0 */
++static uint32_t hg_gpu_wa = 0;          /* 0400: 1=AS_MEMATTR Write-Allocate (0x888d8d vs 0x888d88) */
++static uint32_t hg_as_wa_applied = 0;
+ static uint32_t hg_irq_mode = 1;        /* 0398: 1 = hybrid 120us spin + CPU1 JOB_IRQ, 0 = spin+nap */
+ SYSCTL_UINT(_kern, OID_AUTO, herolte_gpu_pipe, CTLFLAG_RW | CTLFLAG_LOCKED, &hg_pipe_on, 0,
+     "Mali-T880 pipelining (0=serial, 1=pair, 2=JS_HEAD_NEXT continuous)");
+ SYSCTL_UINT(_kern, OID_AUTO, herolte_gpu_l2opt, CTLFLAG_RW | CTLFLAG_LOCKED, &hg_l2_opt, 0,
+-    "Mali-T880 intermediate JS0 L2 retention (0=full clean+inv, 1=clean only)");
++    "Mali-T880 intermediate JS0 L2 retention (0=clean+inv, 1=clean, 2=no-flush)");
++SYSCTL_UINT(_kern, OID_AUTO, herolte_gpu_wa, CTLFLAG_RW | CTLFLAG_LOCKED, &hg_gpu_wa, 0,
++    "Mali-T880 AS_MEMATTR Write-Allocate L2 policy (0=0x88 imp-def, 1=0x8d write-alloc)");
+ SYSCTL_UINT(_kern, OID_AUTO, herolte_gpu_irq, CTLFLAG_RW | CTLFLAG_LOCKED, &hg_irq_mode, 0,
+     "Mali-T880 hybrid spin+JOB_IRQ wakeup on CPU 1 (0=poll+nap, 1=hybrid IRQ)");
+ 
+@@ -452,9 +456,14 @@ static uint32_t hg_q_waiters;
+ static void
+ hg_quirks(void)
+ {
++	static bool logged_l2;
+ 	hg_wr(hg_gpu, 0xf04, hg_rd(hg_gpu, 0xf04) | (1u << 16));       /* SC_LS_ALLOW_ATTR_TYPES */
+ 	hg_wr(hg_gpu, 0xf08, hg_rd(hg_gpu, 0xf08) | 1u);                /* TC_CLOCK_GATE_OVERRIDE */
+ 	hg_wr(hg_gpu, 0xf00, 0x3fu << 3);                               /* JM_JOB_THROTTLE_LIMIT */
++	if (!logged_l2) {
++		logged_l2 = true;
++		printf("HEROLTE GPU: L2_MMU_CONFIG=%#x\n", hg_rd(hg_gpu, 0xf0c));
++	}
+ }
+ 
+ /*
+@@ -1111,9 +1120,10 @@ hg_run(unsigned js, const char *what)
+ 	 * backboardd ~57 MMU round trips a frame). */
+ 	if (!hg_as_ok) {
+ 		uint64_t transtab = HG_TEST_PA | 0x7;
++		uint32_t wa = hg_gpu_wa;
+ 		hg_wr(hg_gpu, AS0 + 0x00, (uint32_t)transtab);
+ 		hg_wr(hg_gpu, AS0 + 0x04, (uint32_t)(transtab >> 32));
+-		hg_wr(hg_gpu, AS0 + 0x08, 0x888d88);
++		hg_wr(hg_gpu, AS0 + 0x08, wa ? 0x888d8du : 0x888d88u);
+ 		hg_wr(hg_gpu, AS0 + 0x0c, 0);
+ 		hg_wr(hg_gpu, AS0 + 0x18, 1);           /* AS_COMMAND_UPDATE */
+ 		for (unsigned i = 0; i < 10000 && (hg_rd(hg_gpu, AS0 + 0x28) & 1); i++) {
+@@ -1123,6 +1133,7 @@ hg_run(unsigned js, const char *what)
+ 			printf("HEROLTE GPU: %s: MMU update timeout\n", what);
+ 			return false;
+ 		}
++		hg_as_wa_applied = wa;
+ 		hg_as_ok = true;
+ 	}
+ 	/*
+@@ -3274,7 +3285,9 @@ hg_run_pipe_locked(void)
+ 			uint32_t flush_end;
+ 			if (js == 1) {
+ 				flush_end = (hg_flush_mode >= 3) ? (1u << 12) : (3u << 12);
+-			} else if (hg_l2_opt && !(flags & 1u)) {
++			} else if (hg_l2_opt >= 2 && !(flags & 1u)) {
++				flush_end = 0u; /* intermediate GPU-only JS0: keep 512 KiB L2 hot */
++			} else if (hg_l2_opt == 1 && !(flags & 1u)) {
+ 				flush_end = (1u << 12); /* intermediate GPU-only JS0: clean without invalidating L2 */
+ 			} else {
+ 				flush_end = (3u << 12);
+@@ -3443,6 +3456,9 @@ hg_worker_thread(__unused void *arg, __unused wait_result_t wr)
+ 
+ 		lck_mtx_lock(hg_mtx);
+ 		hg_g3d_wake_locked();
++		if (hg_gpu_wa != hg_as_wa_applied) {
++			hg_as_ok = false;
++		}
+ 		if (hg_pipe_on >= 2 && hg_up_state == 1 && hg_as_ok) {
+ 			hg_run_pipe_locked();
+ 		} else {
+@@ -4937,7 +4953,7 @@ void
+ herolte_touch_boost(void)
+ {
+ 	uint64_t deadline;
+-	clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
++	clock_interval_to_deadline(3000, NSEC_PER_MSEC, &deadline);
+ 	__atomic_store_n(&hg_touch_boost_until, deadline, __ATOMIC_RELEASE);
+ 	thread_wakeup((event_t)&hg_power_ev);
+ }
+@@ -5058,7 +5074,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 	extern kern_return_t processor_info(processor_t, processor_flavor_t, host_t *, processor_info_t, mach_msg_type_number_t *);
+ 	/* 0470: two thresholds, each judged at the rate it applies to (728 MHz makes the same work ~3x the core time):
+ 	 * down under herogov_lo % (12) for herogov_ms at the high rate, up over herogov_hi % (50) at the low rate */
+-	uint32_t gov = 1, gov_lo = 10, gov_hi = 40, gov_ms = 1500, gov_quiet_ms = 0, gov_switches = 0;
++	uint32_t gov = 1, gov_lo = 15, gov_hi = 45, gov_ms = 2000, gov_quiet_ms = 0, gov_switches = 0;
+ 	uint32_t g3d_dvfs = 1, mngs_off_en = 1;
+ 	PE_parse_boot_argn("herogpu_dvfs", &g3d_dvfs, sizeof(g3d_dvfs));
+ 	PE_parse_boot_argn("heromngs_off", &mngs_off_en, sizeof(mngs_off_en));
+@@ -5125,7 +5141,8 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			idle_low = true;
+ 			gov_low_ms += poll_ms;
+ 		} else if (gov) {
+-			uint64_t busy = 0, all = 0;
++			uint64_t all = 0;
++			uint32_t max_pct = 0;
+ 			for (int cpu = 4; cpu < 8; cpu++) {
+ 				if (mngs_off_mask & (1u << cpu)) {
+ 					continue;
+@@ -5141,14 +5158,21 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 					unsigned int u = li.cpu_ticks[CPU_STATE_USER] - gov_last[cpu][CPU_STATE_USER],
+ 					    sy = li.cpu_ticks[CPU_STATE_SYSTEM] - gov_last[cpu][CPU_STATE_SYSTEM],
+ 					    id = li.cpu_ticks[CPU_STATE_IDLE] - gov_last[cpu][CPU_STATE_IDLE];
+-					busy += u + sy;
+-					all += u + sy + id;
++					uint64_t cbusy = (uint64_t)u + sy;
++					uint64_t call = cbusy + id;
++					if (call > 0) {
++						uint32_t cpct = (uint32_t)(cbusy * 100 / call);
++						if (cpct > max_pct) {
++							max_pct = cpct;
++						}
++						all += call;
++					}
+ 				}
+ 				memcpy(gov_last[cpu], li.cpu_ticks, sizeof(li.cpu_ticks));
+ 			}
+ 			gov_have = true;
+ 			if (all > 0) {
+-				uint32_t pct = (uint32_t)(busy * 100 / all);
++				uint32_t pct = max_pct;
+ 				gov_n++;
+ 				gov_sum += pct;
+ 				gov_ticks += (uint32_t)all;
+@@ -5158,7 +5182,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 					gov_quiet_ms = pct < gov_lo ? gov_quiet_ms + poll_ms : 0;
+ 					idle_low = gov_quiet_ms >= gov_ms;
+ 				} else {
+-					/* at the low rate: stay low until the cluster is busy over gov_hi */
++					/* at the low rate: stay low until any big core exceeds gov_hi */
+ 					idle_low = pct <= gov_hi;
+ 					gov_quiet_ms = idle_low ? gov_quiet_ms : 0;
+ 					gov_low_ms += poll_ms;
+@@ -5246,7 +5270,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			}
+ 		}
+ 		ha_apollo_go(screen_off && !wake_boost);
+-		if (g3d_dvfs && (hg_g3d_is_low || hg_cores_are_off || hg_g3d_pd_off) && wake_boost && lck_mtx_try_lock(hg_mtx)) {
++		if (g3d_dvfs && (hg_g3d_is_low || hg_cores_are_off || hg_g3d_pd_off) && touch_boost && lck_mtx_try_lock(hg_mtx)) {
+ 			hg_g3d_wake_locked();
+ 			lck_mtx_unlock(hg_mtx);
+ 		}
+diff --git a/iokit/Kernel/arm/HeroGPU.cpp b/iokit/Kernel/arm/HeroGPU.cpp
+index 873d57b..aaff679 100644
+--- a/iokit/Kernel/arm/HeroGPU.cpp
++++ b/iokit/Kernel/arm/HeroGPU.cpp
+@@ -401,6 +401,8 @@ HeroGPU::start(IOService *provider)
+ 	return true;
+ }
+ 
++#define HEROGPU_POOL_MAX        192
++
+ bool
+ HeroGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+ {
+@@ -410,7 +412,7 @@ HeroGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type
+ 	fTask = owningTask;
+ 	fLock = IOLockAlloc();
+ 	fBOs = (struct herogpu_bo *)IOMallocZeroData(HEROGPU_MAX_BOS * sizeof(*fBOs));
+-	fPool = (struct herogpu_bo *)IOMallocZeroData(96 * sizeof(*fPool));
++	fPool = (struct herogpu_bo *)IOMallocZeroData(HEROGPU_POOL_MAX * sizeof(*fPool));
+ 	return fLock != NULL && fBOs != NULL && fPool != NULL && herolte_gpu_up();
+ }
+ 
+@@ -449,7 +451,7 @@ HeroGPUUserClient::scrubThread(void *arg, __unused wait_result_t wr)
+ 		bo.dirty = false;
+ 
+ 		IOLockLock(uc->fLock);
+-		if (uc->fScrubStop || uc->fPool == NULL || uc->fPoolCount >= 96 ||
++		if (uc->fScrubStop || uc->fPool == NULL || uc->fPoolCount >= HEROGPU_POOL_MAX ||
+ 		    uc->fPoolBytes + bytes > (128ull << 20)) {
+ 			IOLockUnlock(uc->fLock);
+ 			herogpu_bo_free(&bo);
+@@ -486,7 +488,7 @@ HeroGPUUserClient::recycleBO(struct herogpu_bo *bo)
+ {
+ 	uint64_t bytes = (uint64_t)bo->pages * 0x1000;
+ 	if (bo->surface == NULL && bo->mem != NULL && fPool != NULL && !fScrubStop &&
+-	    bytes <= (16ull << 20) && fPoolCount < 96 &&
++	    bytes <= (16ull << 20) && fPoolCount < HEROGPU_POOL_MAX &&
+ 	    fPoolBytes + bytes <= (128ull << 20)) {
+ 		bo->dirty = true;
+ 		fPool[fPoolCount++] = *bo;
+@@ -537,7 +539,7 @@ HeroGPUUserClient::free(void)
+ 	OSSafeReleaseNULL(fStatusMap);
+ 	drainPool();
+ 	if (fPool != NULL) {
+-		IOFreeData(fPool, 96 * sizeof(*fPool));
++		IOFreeData(fPool, HEROGPU_POOL_MAX * sizeof(*fPool));
+ 		fPool = NULL;
+ 	}
+ 	if (fBOs != NULL) {
+@@ -584,12 +586,19 @@ HeroGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
+ 		uint32_t need_pages = (uint32_t)(need_bytes / 0x1000);
+ 		bool reused = false;
+ 		if (need_pages > 0 && fPool != NULL) {
++			uint32_t max_pages = need_pages + (need_pages >> 3);
+ 			int best = -1;
+ 			for (unsigned p = 0; p < fPoolCount; p++) {
+-				if (fPool[p].pages == need_pages) {
++				uint32_t pg = fPool[p].pages;
++				if (pg < need_pages || pg > max_pages) {
++					continue;
++				}
++				if (best < 0 ||
++				    (!fPool[p].dirty && fPool[best].dirty) ||
++				    (fPool[p].dirty == fPool[best].dirty && pg < fPool[best].pages)) {
+ 					best = (int)p;
+-					if (!fPool[p].dirty) {
+-						break; /* already scrubbed on A53: 0 us zeroing! */
++					if (!fPool[p].dirty && pg == need_pages) {
++						break; /* exact clean match on A53: 0 us zeroing! */
+ 					}
+ 				}
+ 			}
+@@ -597,10 +606,11 @@ HeroGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
+ 				fBOs[i] = fPool[best];
+ 				fPool[best] = fPool[--fPoolCount];
+ 				bzero(&fPool[fPoolCount], sizeof(fPool[0]));
+-				fPoolBytes -= need_bytes;
++				uint64_t got_bytes = (uint64_t)fBOs[i].pages * 0x1000;
++				fPoolBytes -= got_bytes;
+ 				if (fBOs[i].dirty) {
+ 					uintptr_t k = (uintptr_t)fBOs[i].mem->getBytesNoCopy();
+-					herogpu_bo_zero_clean(k, need_bytes);
++					herogpu_bo_zero_clean(k, got_bytes);
+ 					fBOs[i].dirty = false;
+ 				}
+ 				reused = true;

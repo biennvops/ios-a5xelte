@@ -122,6 +122,26 @@ edit('src/gallium/frontends/osmesa/osmesa.c',
      "   osmesa->st->frontend_context = osmesa;\n"
      "   { const char *gt = getenv(\"HERO_GLTHREAD\");\n"
      "     if (gt && gt[0] == '1') _mesa_glthread_init(osmesa->st->ctx); }\n")
+edit('src/gallium/frontends/osmesa/osmesa.c',
+     "      pp_free(osmesa->pp);\n"
+     "      st_destroy_context(osmesa->st);\n",
+     "      if (osmesa->st && osmesa->st->ctx)\n"
+     "         _mesa_glthread_finish(osmesa->st->ctx);\n"
+     "      pp_free(osmesa->pp);\n"
+     "      st_destroy_context(osmesa->st);\n")
+edit('src/gallium/frontends/osmesa/osmesa.c',
+     "   if (!osmesa && !buffer) {\n"
+     "      st_api_make_current(NULL, NULL, NULL);\n"
+     "      return GL_TRUE;\n"
+     "   }\n",
+     "   { OSMesaContext cur = OSMesaGetCurrentContext();\n"
+     "     if (cur && cur->st && cur->st->ctx) _mesa_glthread_finish(cur->st->ctx); }\n"
+     "   if (!osmesa && !buffer) {\n"
+     "      st_api_make_current(NULL, NULL, NULL);\n"
+     "      return GL_TRUE;\n"
+     "   }\n"
+     "   if (osmesa && osmesa->st && osmesa->st->ctx)\n"
+     "      _mesa_glthread_finish(osmesa->st->ctx);\n")
 
 # Panfrost BO cache tuning: scan past busy BOs in dontwait fetch, round medium BOs to
 # cache-friendly sizes for higher hit rate across animated FBOs, and cap LRU at 256 BOs / 10 s
@@ -152,6 +172,9 @@ edit('src/gallium/drivers/panfrost/pan_bo.c',
      "      list_del(&entry->lru_link);\n"
      "      panfrost_bo_free(entry);\n"
      "   }\n",
+     "   static unsigned evict_tick;\n"
+     "   if ((++evict_tick & 31u) != 0)\n"
+     "      return;\n"
      "   unsigned kept = 0;\n"
      "   list_for_each_entry_safe_rev(struct panfrost_bo, entry, &dev->bo_cache.lru,\n"
      "                                lru_link) {\n"
