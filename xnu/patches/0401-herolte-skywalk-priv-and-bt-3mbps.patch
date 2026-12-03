@@ -1,0 +1,386 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -399,12 +399,74 @@
+ } sweet_priv_logged[SWEET_PRIV_LOG_MAX];
+ static int sweet_priv_logged_count;
+ 
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++static const char *
++sweet_priv_entitlement(int priv)
++{
++	switch (priv) {
++	case PRIV_PROC_UUID_POLICY:
++		return "com.apple.private.kernel.uuid-policy";
++	case PRIV_SYSTEM_OVERRIDE:
++		return "com.apple.private.kernel.system-override";
++	case PRIV_AUDIO_LATENCY:
++		return "com.apple.private.kernel.audio_latency";
++	case PRIV_SETPRIORITY_DARWIN_ROLE:
++		return "com.apple.private.kernel.setpriority-darwin-role";
++	case PRIV_PROC_CPUMON_OVERRIDE:
++		return "com.apple.private.kernel.override-cpumon";
++	case PRIV_NET_PRIVILEGED_SOCKET_DELEGATE:
++		return "com.apple.private.network.socket-delegate";
++	case PRIV_NET_INTERFACE_CONTROL:
++		return "com.apple.private.network.interface-control";
++	case PRIV_NET_PRIVILEGED_NETWORK_STATISTICS:
++		return "com.apple.private.network.statistics";
++	case PRIV_NET_PRIVILEGED_NECP_POLICIES:
++		return "com.apple.private.necp.policies";
++	case PRIV_NET_PRIVILEGED_NECP_MATCH:
++		return "com.apple.private.necp.match";
++	case PRIV_NET_RESTRICTED_MULTIPATH_EXTENDED:
++		return "com.apple.developer.networking.multipath";
++	case PRIV_NET_RESTRICTED_ROUTE_NC_READ:
++		return "com.apple.developer.networking.route_nc_read";
++	case PRIV_SKYWALK_REGISTER_USER_PIPE:
++		return "com.apple.private.skywalk.register-user-pipe";
++	case PRIV_SKYWALK_REGISTER_KERNEL_PIPE:
++		return "com.apple.private.skywalk.register-kernel-pipe";
++	case PRIV_SKYWALK_REGISTER_NET_IF:
++		return "com.apple.private.skywalk.register-net-if";
++	case PRIV_SKYWALK_REGISTER_FLOW_SWITCH:
++		return "com.apple.private.skywalk.register-flow-switch";
++	case PRIV_SKYWALK_LOW_LATENCY_CHANNEL:
++		return "com.apple.private.skywalk.low-latency-channel";
++	case PRIV_SKYWALK_OBSERVE_ALL:
++		return "com.apple.private.skywalk.observe-all";
++	case PRIV_SKYWALK_OBSERVE_STATS:
++		return "com.apple.private.skywalk.observe-stats";
++	default:
++		return NULL;
++	}
++}
++#endif
++
+ static int
+-sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
++sweet_sandbox_priv_grant(kauth_cred_t cred, int priv)
+ {
+ 	if (priv == PRIV_WORK_INTERVAL) {
+ 		return 0;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	const char *ent = sweet_priv_entitlement(priv);
++	if (ent != NULL && cred != NULL) {
++		kauth_cred_t cur = kauth_cred_get();
++		proc_t p = current_proc();
++		if (cur != NULL && p != NULL && kauth_cred_getuid(cred) == kauth_cred_getuid(cur) &&
++		    sweet_amfi_query_boolean_with_proc(p, ent) == KERN_SUCCESS) {
++			return 0;
++		}
++	}
++#else
++	(void)cred;
++#endif
+ 	char name[20];
+ 	proc_selfname(name, sizeof(name));
+ 	for (int i = 0; i < sweet_priv_logged_count; i++) {
+@@ -415,7 +477,8 @@
+ 	}
+ 	if (sweet_priv_logged_count < SWEET_PRIV_LOG_MAX) {
+ 		sweet_priv_logged[sweet_priv_logged_count].priv = priv;
+-		strlcpy(sweet_priv_logged[sweet_priv_logged_count].name, name, sizeof(name));
++		strlcpy(sweet_priv_logged[sweet_priv_logged_count].name, name,
++		    sizeof(sweet_priv_logged[sweet_priv_logged_count].name));
+ 		sweet_priv_logged_count++;
+ 		printf("SWEET Sandbox: %s privilege %d denied\n", name, priv);
+ 	}
+diff --git a/bsd/dev/herolte_gl.c b/bsd/dev/herolte_gl.c
+--- a/bsd/dev/herolte_gl.c
++++ b/bsd/dev/herolte_gl.c
+@@ -697,22 +697,45 @@
+ 	return n;
+ }
+ 
++static unsigned
++notefe_uart_drain(vm_offset_t uart, uint8_t *buf, unsigned max)
++{
++	unsigned n = 0;
++	while (n < max) {
++		uint32_t st = notefe_rd(uart, 0x18);
++		if (!((st & 0xff) || (st & (1u << 8)))) {
++			break;
++		}
++		buf[n++] = (uint8_t)notefe_rd(uart, 0x24);
++	}
++	return n;
++}
++
+ static bool
+-notefe_uart_write(vm_offset_t uart, const uint8_t *buf, unsigned n)
++notefe_uart_write_drain(vm_offset_t uart, const uint8_t *buf, unsigned n, uint8_t *rx, size_t *rx_len, size_t rx_cap)
+ {
+ 	for (unsigned i = 0; i < n; i++) {
+ 		unsigned t = 0;
+ 		while (notefe_rd(uart, 0x18) & (1u << 24)) {
+-			if ((t += 10) > 100000) {
++			if (rx != NULL && rx_len != NULL && *rx_len < rx_cap) {
++				*rx_len += notefe_uart_drain(uart, rx + *rx_len, (unsigned)(rx_cap - *rx_len));
++			}
++			if ((t += 5) > 200000) {
+ 				return false;
+ 			}
+-			delay(10);
++			delay(5);
+ 		}
+ 		notefe_wr(uart, 0x20, buf[i]);
+ 	}
+ 	return true;
+ }
+ 
++static bool
++notefe_uart_write(vm_offset_t uart, const uint8_t *buf, unsigned n)
++{
++	return notefe_uart_write_drain(uart, buf, n, NULL, NULL, 0);
++}
++
+ static void
+ notefe_hex(const char *what, const uint8_t *b, unsigned n)
+ {
+@@ -748,8 +771,32 @@
+ }
+ 
+ static void notefe_bt_patch(vm_offset_t uart);
++static uint64_t notefe_bt_uart_rate;
++static uint32_t notefe_bt_cur_baud = 115200;
++static bool notefe_bt_reset_keeps_baud = true;
+ 
++SYSCTL_UINT(_kern, OID_AUTO, notefe_bt_baud, CTLFLAG_RD | CTLFLAG_LOCKED, &notefe_bt_cur_baud, 0,
++    "Note FE: current Bluetooth UART1 baud rate");
++
+ static void
++notefe_bt_uart_baud(vm_offset_t uart, uint64_t rate, uint32_t baud)
++{
++	for (unsigned t = 0; t < 20000 && !(notefe_rd(uart, 0x10) & (1u << 2)); t += 10) {
++		delay(10);
++	}
++	uint64_t div = (rate + baud / 2) / baud;
++	uint32_t ubrdiv = div >= 16 ? (uint32_t)(div / 16 - 1) : 0;
++	uint32_t ufrac = (uint32_t)(div & 15);
++	notefe_wr(uart, 0x28, ubrdiv);
++	notefe_wr(uart, 0x2c, ufrac);
++	notefe_wr(uart, 0x08, 0x7);
++	delay(100);
++	notefe_wr(uart, 0x08, 0x1);
++	notefe_bt_cur_baud = baud;
++	printf("NOTEFE BT: uart1 %u from %llu Hz: UBRDIV %u UFRACVAL %u\n", baud, rate, ubrdiv, ufrac);
++}
++
++static void
+ notefe_bt_up(int level, vm_offset_t top, vm_offset_t pins, vm_offset_t pins_i, vm_offset_t uart)
+ {
+ 	if (level == 6) {
+@@ -762,22 +809,16 @@
+ 		printf("NOTEFE BT: clock rate %llu Hz unusable, stopping\n", rate);
+ 		return;
+ 	}
++	notefe_bt_uart_rate = rate;
+ 	for (unsigned pin = 0; pin < 4; pin++) {
+ 		notefe_pin(pins, 0x00, pin, 2, 3, -1);
+ 	}
+ 	notefe_wr(uart, 0x38, 0xf);                     /* UINTM: all masked */
+ 	notefe_wr(uart, 0x30, 0xf);                     /* UINTP: cleared */
+-	notefe_wr(uart, 0x08, 0x7);                     /* UFCON: FIFO on, both reset */
+-	delay(100);
+-	notefe_wr(uart, 0x08, 0x1);
+ 	notefe_wr(uart, 0x00, 0x3);                     /* ULCON: 8N1 */
+ 	notefe_wr(uart, 0x0c, 0);                       /* UMCON: no flow control yet */
+-	uint64_t div = rate / 115200;
+-	notefe_wr(uart, 0x28, (uint32_t)(div / 16 - 1));
+-	notefe_wr(uart, 0x2c, (uint32_t)(div & 15));
++	notefe_bt_uart_baud(uart, rate, 115200);
+ 	notefe_wr(uart, 0x04, 0x5 | (1u << 5));         /* UCON: RX/TX by the CPU, loopback */
+-	printf("NOTEFE BT: uart1 115200 from %llu Hz: UBRDIV %u UFRACVAL %u\n", rate, (unsigned)(div / 16 - 1),
+-	    (unsigned)(div & 15));
+ 	uint8_t out[16], in[64];
+ 	for (unsigned i = 0; i < 16; i++) {
+ 		out[i] = (uint8_t)(0xa5 ^ (i * 17));
+@@ -906,6 +947,45 @@
+ 		name[k] = 0;
+ 		printf("NOTEFE BT: after patch: local name \"%s\"\n", name);
+ 	}
++	/* Switch patched BCM4359C0 + Exynos UART1 to 3 Mbps for A2DP audio throughput (0xfc18). */
++	uint8_t bcmd[10] = { 0x01, 0x18, 0xfc, 0x06, 0x00, 0x00, 0xc0, 0xc6, 0x2d, 0x00 };
++	if (notefe_uart_write(uart, bcmd, sizeof(bcmd))) {
++		n = notefe_uart_read(uart, ev, 3, 500000, 3);
++		if (n == 3 && ev[0] == 0x04) {
++			n += notefe_uart_read(uart, ev + 3, MIN((unsigned)ev[2], (unsigned)sizeof(ev) - 3), 500000, ev[2]);
++		}
++		if (n >= 7 && ev[1] == 0x0e && ev[4] == 0x18 && ev[5] == 0xfc && ev[6] == 0 && notefe_bt_uart_rate) {
++			delay(10000);
++			notefe_bt_uart_baud(uart, notefe_bt_uart_rate, 3000000);
++			delay(10000);
++			n = notefe_hci(uart, 0x1001, ev, sizeof(ev));
++			if (n >= 15 && ev[1] == 0x0e && ev[6] == 0) {
++				/* Verify whether HCI_Reset preserves 3 Mbps so nbt_command handles BlueTool/bluetoothd resets cleanly. */
++				unsigned r = notefe_hci(uart, 0x0c03, ev, sizeof(ev));
++				if (r >= 7 && ev[1] == 0x0e && ev[6] == 0 &&
++				    notefe_hci(uart, 0x1001, ev, sizeof(ev)) >= 15 && ev[6] == 0) {
++					notefe_bt_reset_keeps_baud = true;
++					printf("NOTEFE BT: 3000000 baud active (HCI_Reset preserves baud)\n");
++				} else {
++					notefe_bt_reset_keeps_baud = false;
++					notefe_bt_uart_baud(uart, notefe_bt_uart_rate, 115200);
++					delay(10000);
++					if (notefe_uart_write(uart, bcmd, sizeof(bcmd)) &&
++					    notefe_uart_read(uart, ev, 7, 500000, 7) >= 7 && ev[6] == 0) {
++						delay(10000);
++						notefe_bt_uart_baud(uart, notefe_bt_uart_rate, 3000000);
++						delay(10000);
++						printf("NOTEFE BT: 3000000 baud active (re-applied after HCI_Reset)\n");
++					} else {
++						printf("NOTEFE BT: 3000000 baud restore failed, staying at 115200\n");
++					}
++				}
++			} else {
++				printf("NOTEFE BT: chip did not answer at 3000000 baud, falling back to 115200\n");
++				notefe_bt_uart_baud(uart, notefe_bt_uart_rate, 115200);
++			}
++		}
++	}
+ }
+ 
+ static int
+@@ -981,7 +1061,7 @@
+ static struct termios nbt_termios;
+ static uint64_t nbt_to_chip, nbt_to_ios, nbt_lost, nbt_local, nbt_fixed, nbt_resync;
+ static unsigned nbt_logged;
+-#define NBT_TXQ 32768
++#define NBT_TXQ 65536
+ static uint8_t nbt_txq[NBT_TXQ];                /* iOS -> chip, not yet parsed */
+ static size_t nbt_txq_len;
+ static uint8_t nbt_vsc_sub[1024];               /* first parameter of the last vendor command per OCF */
+@@ -1295,7 +1375,7 @@
+ 
+ /* one command from iOS: answered here or sent to the chip */
+ static void
+-nbt_command(const uint8_t *p, size_t len)
++nbt_command(const uint8_t *p, size_t len, uint8_t *rx, size_t *rx_len, size_t rx_cap)
+ {
+ 	uint16_t op = (uint16_t)(p[1] | p[2] << 8);
+ 	bool local = op == 0xfc18 || op == 0xfc2e || op == 0xfc4c || op == 0xfc4e || op == 0xfc27 || op == 0xfc45;
+@@ -1310,12 +1390,43 @@
+ 	if (op == 0x204a) {
+ 		uint8_t size = 3;
+ 		nbt_complete(op, &size, 1);
++		return;
++	}
++	if (op == 0x0c03 && notefe_bt_cur_baud != 115200 && !notefe_bt_reset_keeps_baud && notefe_bt_uart_rate) {
++		uint32_t want_baud = notefe_bt_cur_baud;
++		if (notefe_uart_write_drain(nbt_uart, p, (unsigned)len, rx, rx_len, rx_cap)) {
++			nbt_to_chip += len;
++		} else {
++			nbt_lost += len;
++			return;
++		}
++		notefe_bt_uart_baud(nbt_uart, notefe_bt_uart_rate, 115200);
++		uint8_t ev[64];
++		unsigned n = notefe_uart_read(nbt_uart, ev, 3, 500000, 3);
++		if (n == 3 && ev[0] == 0x04) {
++			n += notefe_uart_read(nbt_uart, ev + 3, MIN((unsigned)ev[2], (unsigned)sizeof(ev) - 3), 500000, ev[2]);
++		}
++		uint8_t bcmd[10] = {
++			0x01, 0x18, 0xfc, 0x06, 0x00, 0x00,
++			(uint8_t)(want_baud & 0xff), (uint8_t)((want_baud >> 8) & 0xff),
++			(uint8_t)((want_baud >> 16) & 0xff), (uint8_t)((want_baud >> 24) & 0xff),
++		};
++		uint8_t bev[64];
++		if (notefe_uart_write(nbt_uart, bcmd, sizeof(bcmd)) &&
++		    notefe_uart_read(nbt_uart, bev, 7, 500000, 7) >= 7 && bev[6] == 0) {
++			delay(10000);
++			notefe_bt_uart_baud(nbt_uart, notefe_bt_uart_rate, want_baud);
++			delay(10000);
++		}
++		if (n > 0) {
++			nbt_to_ios_bytes(ev, n);
++		}
+ 		return;
+ 	}
+ 	if ((op >> 10) == 0x3f) {
+ 		nbt_vsc_sub[op & 0x3ff] = len > 4 ? p[4] : 0;
+ 	}
+-	if (notefe_uart_write(nbt_uart, p, (unsigned)len)) {
++	if (notefe_uart_write_drain(nbt_uart, p, (unsigned)len, rx, rx_len, rx_cap)) {
+ 		nbt_to_chip += len;
+ 	} else {
+ 		nbt_lost += len;
+@@ -1426,46 +1537,60 @@
+ 		nbt_txq_len -= k;
+ 		lck_mtx_unlock(&nbt_lock);
+ 		cmd_len += k;
+-		for (;;) {
+-			long l = nbt_h4_len(cmd, cmd_len, false);
++		size_t cmd_off = 0;
++		while (cmd_off < cmd_len) {
++			long l = nbt_h4_len(cmd + cmd_off, cmd_len - cmd_off, false);
+ 			if (l == 0) {
+ 				break;
+ 			}
+ 			if (l < 0) {
+-				memmove(cmd, cmd + 1, --cmd_len);
++				cmd_off++;
+ 				nbt_resync++;
+ 				continue;
+ 			}
+-			if (cmd[0] == 0x01) {
+-				nbt_command(cmd, (size_t)l);
+-			} else if (notefe_uart_write(nbt_uart, cmd, (unsigned)l)) {
++			if (cmd[cmd_off] == 0x01) {
++				nbt_command(cmd + cmd_off, (size_t)l, rx, &rx_len, sizeof(rx));
++			} else if (notefe_uart_write_drain(nbt_uart, cmd + cmd_off, (unsigned)l, rx, &rx_len, sizeof(rx))) {
+ 				nbt_to_chip += (uint64_t)l;
++			} else {
++				nbt_lost += (uint64_t)l;
+ 			}
+-			memmove(cmd, cmd + l, cmd_len - (size_t)l);
+-			cmd_len -= (size_t)l;
++			cmd_off += (size_t)l;
+ 			busy = true;
+ 		}
+-		unsigned got = notefe_uart_read(nbt_uart, rx + rx_len, (unsigned)(sizeof(rx) - rx_len), 1, 0);
++		if (cmd_off > 0) {
++			if (cmd_off < cmd_len) {
++				memmove(cmd, cmd + cmd_off, cmd_len - cmd_off);
++			}
++			cmd_len -= cmd_off;
++		}
++		unsigned got = notefe_uart_drain(nbt_uart, rx + rx_len, (unsigned)(sizeof(rx) - rx_len));
+ 		rx_len += got;
+ 		busy = busy || got;
+-		for (;;) {
+-			long l = nbt_h4_len(rx, rx_len, true);
++		size_t rx_off = 0;
++		while (rx_off < rx_len) {
++			long l = nbt_h4_len(rx + rx_off, rx_len - rx_off, true);
+ 			if (l == 0) {
+ 				break;
+ 			}
+ 			if (l < 0) {
+-				memmove(rx, rx + 1, --rx_len);
++				rx_off++;
+ 				nbt_resync++;
+ 				continue;
+ 			}
+-			if (rx[0] == 0x04) {
+-				nbt_event(rx, (size_t)l);
++			if (rx[rx_off] == 0x04) {
++				nbt_event(rx + rx_off, (size_t)l);
+ 			} else {
+-				nbt_to_ios_bytes(rx, (size_t)l);
++				nbt_to_ios_bytes(rx + rx_off, (size_t)l);
+ 			}
+-			memmove(rx, rx + l, rx_len - (size_t)l);
+-			rx_len -= (size_t)l;
++			rx_off += (size_t)l;
+ 		}
++		if (rx_off > 0) {
++			if (rx_off < rx_len) {
++				memmove(rx, rx + rx_off, rx_len - rx_off);
++			}
++			rx_len -= rx_off;
++		}
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - last_report, &ns);
+ 		if (ns > 60ull * NSEC_PER_SEC) {
+ 			last_report = mach_absolute_time();
