@@ -163,6 +163,8 @@ enum {
 	kAudioDevicePropertySafetyOffset = 'saft', kAudioDevicePropertyNominalSampleRate = 'nsrt',
 	kAudioDevicePropertyAvailableNominalSampleRates = 'nsr#', kAudioDevicePropertyIsHidden = 'hidn',
 	kAudioDevicePropertyPreferredChannelsForStereo = 'dch2', kAudioDevicePropertyZeroTimeStampPeriod = 'ring',
+	kAudioDevicePropertyClockAlgorithm = 'clok', kAudioDevicePropertyClockIsStable = 'cstb',
+	kAudioDeviceClockAlgorithmRaw = 'raww',
 	kAudioSelectorControlClassID = 'slct', kAudioDataSourceControlClassID = 'dsrc',
 	kAudioSelectorControlPropertyCurrentItem = 'scci', kAudioSelectorControlPropertyAvailableItems = 'scai',
 	kAudioSelectorControlPropertyItemName = 'scin', kAudioSelectorControlPropertyItemKind = 'clkk',
@@ -231,14 +233,21 @@ static struct device devices[] = {
  * is one microphone here, at the bottom: 'imic', the iPhone's internal (bottom) one.
  */
 #define MIC_SOURCE              'imic'
+#define MIC_SOURCE_FRONT        'fmic'
+#define MIC_SOURCE_SUB          'smic'
+#define MIC_SOURCE_TOP          'tmic'
+static UInt32 mic_source = MIC_SOURCE;
 #define MANUFACTURER            CFSTR("redwood")
-/* how often a device says where its clock is, in frames: also the largest I/O buffer the HAL will use */
-#define TIMESTAMP_PERIOD        16384
+/* how often a device says where its clock is, in frames: >= 10923 and exact ticks at 26 MHz (6,500,000 ticks) */
+#define TIMESTAMP_PERIOD        12000
 
 static AudioServerPlugInHostRef host;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int sink = -1;                   /* /dev/hakios-audio */
-static Float64 ticks_per_frame;
+static int mic = -1;                    /* /dev/hakios-mic */
+static UInt64 period_ticks;
+static UInt64 clock_anchor;
+static unsigned clock_running;
 static UInt64 written, refused;         /* frames since the speaker's I/O started */
 static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
 static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (Darwin sets it once it routes there) */
@@ -353,7 +362,8 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 
 	host = the_host;
 	mach_timebase_info(&timebase);
-	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / HAKIOS_AUDIO_RATE;
+	period_ticks = ((UInt64)TIMESTAMP_PERIOD * 1000000000ULL * timebase.denom) /
+	    ((UInt64)timebase.numer * HAKIOS_AUDIO_RATE);
 	sink = open(HAKIOS_AUDIO_DEVICE, O_WRONLY);
 	say("hakios: audio: the speaker is with the HAL (%s: %s)\n", HAKIOS_AUDIO_DEVICE, sink < 0 ? strerror(errno) : "open");
 	return 0;
@@ -473,12 +483,28 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(0);
 			break;
 		case kAudioSelectorControlPropertyCurrentItem:
+			WORD(mic_source);
+			break;
 		case kAudioSelectorControlPropertyAvailableItems:
-			WORD(MIC_SOURCE);
+			LIST(MIC_SOURCE);
+			LIST(MIC_SOURCE_FRONT);
+			LIST(MIC_SOURCE_SUB);
+			LIST(MIC_SOURCE_TOP);
 			break;
 		case kAudioSelectorControlPropertyItemName:
-			if (qualifier_size == sizeof(UInt32) && qualifier != NULL && *(const UInt32 *)qualifier == MIC_SOURCE) {
-				STRING(CFSTR("Bottom"));
+			if (qualifier_size == sizeof(UInt32) && qualifier != NULL) {
+				UInt32 q = *(const UInt32 *)qualifier;
+				if (q == MIC_SOURCE) {
+					STRING(CFSTR("Bottom"));
+				} else if (q == MIC_SOURCE_FRONT) {
+					STRING(CFSTR("Front"));
+				} else if (q == MIC_SOURCE_SUB) {
+					STRING(CFSTR("Secondary"));
+				} else if (q == MIC_SOURCE_TOP) {
+					STRING(CFSTR("Top"));
+				} else {
+					STRING(CFSTR(""));
+				}
 			} else {
 				STRING(CFSTR(""));
 			}
@@ -547,6 +573,12 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(d->object);
 			break;
 		case kAudioDevicePropertyClockDomain:
+		case kAudioDevicePropertyClockIsStable:
+			WORD(1);
+			break;
+		case kAudioDevicePropertyClockAlgorithm:
+			WORD(kAudioDeviceClockAlgorithmRaw);
+			break;
 		case kAudioDevicePropertyLatency:
 		case kAudioDevicePropertySafetyOffset:
 		case kAudioDevicePropertyIsHidden:
@@ -753,7 +785,8 @@ get_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 	if (v.size > room) {
 		/* a list may be asked for in part; anything else must fit */
 		if (address->mSelector != kAudioObjectPropertyOwnedObjects && address->mSelector != kAudioDevicePropertyStreams &&
-		    address->mSelector != kAudioPlugInPropertyDeviceList) {
+		    address->mSelector != kAudioPlugInPropertyDeviceList &&
+		    address->mSelector != kAudioSelectorControlPropertyAvailableItems) {
 			return kAudioHardwareBadPropertySizeError;
 		}
 		v.size = room - room % sizeof(UInt32);
@@ -764,6 +797,16 @@ get_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 	}
 	*size = v.size;
 	return 0;
+}
+
+static uint32_t
+mic_kernel_source(UInt32 s)
+{
+	if (s == MIC_SOURCE_FRONT || s == MIC_SOURCE_SUB || s == MIC_SOURCE_TOP ||
+	    s == 'umic' || s == 'lmic') {
+		return MIC_SOURCE_TOP;
+	}
+	return MIC_SOURCE;
 }
 
 static OSStatus
@@ -802,9 +845,28 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		return 0;
 	}
 	if (object == OBJECT_CODEC_SOURCE) {
-		/* the one microphone there is */
-		return size == sizeof(UInt32) ? (*(const UInt32 *)data == MIC_SOURCE ? 0 : kAudioHardwareIllegalOperationError) :
-		       kAudioHardwareBadPropertySizeError;
+		if (size != sizeof(UInt32)) {
+			return kAudioHardwareBadPropertySizeError;
+		}
+		UInt32 wanted = *(const UInt32 *)data;
+		if (wanted != MIC_SOURCE && wanted != MIC_SOURCE_FRONT && wanted != MIC_SOURCE_SUB &&
+		    wanted != MIC_SOURCE_TOP && wanted != 'umic' && wanted != 'lmic') {
+			return kAudioHardwareIllegalOperationError;
+		}
+		pthread_mutex_lock(&lock);
+		mic_source = wanted;
+		if (mic >= 0) {
+			uint32_t src = mic_kernel_source(mic_source);
+			(void)ioctl(mic, HAKIOS_MIC_SET_SOURCE, &src);
+		}
+		pthread_mutex_unlock(&lock);
+		if (host != NULL) {
+			AudioObjectPropertyAddress changed = {
+				kAudioSelectorControlPropertyCurrentItem, kAudioObjectPropertyScopeGlobal, 0
+			};
+			host->PropertiesChanged(host, OBJECT_CODEC_SOURCE, 1, &changed);
+		}
+		return 0;
 	}
 	if (address->mSelector == kAudioStreamPropertyIsActive) {
 		if (size != sizeof(UInt32)) {
@@ -835,17 +897,20 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
  * listens only while it is open. A read gives what has come and never waits; what it does not
  * give is silence. Said when it starts and stops, with how much came.
  */
-static int mic = -1;
 static UInt64 mic_frames, mic_heard, mic_short;
 static int mic_peak;
 
 static void
 codec_open(void)
 {
-	mic = open("/dev/hakios-mic", O_RDONLY | O_NONBLOCK);
+	mic = open(HAKIOS_MIC_DEVICE, O_RDONLY | O_NONBLOCK);
+	if (mic >= 0) {
+		uint32_t src = mic_kernel_source(mic_source);
+		(void)ioctl(mic, HAKIOS_MIC_SET_SOURCE, &src);
+	}
 	mic_frames = mic_heard = mic_short = 0;
 	mic_peak = 0;
-	say("hakios: audio: the microphone is listened to (/dev/hakios-mic: %s)\n", mic < 0 ? strerror(errno) : "open");
+	say("hakios: audio: the microphone is listened to (%s: %s)\n", HAKIOS_MIC_DEVICE, mic < 0 ? strerror(errno) : "open");
 }
 
 static void
@@ -893,7 +958,12 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 	}
 	pthread_mutex_lock(&lock);
 	if (d->running++ == 0) {
-		d->anchor = mach_absolute_time();
+		UInt64 now = mach_absolute_time();
+		if (clock_running++ == 0) {
+			clock_anchor = now;
+		}
+		UInt64 gp = period_ticks ? (now >= clock_anchor ? (now - clock_anchor) / period_ticks : 0) : 0;
+		d->anchor = clock_anchor + gp * period_ticks;
 		d->periods = 0;
 		if (d->output != 0) {
 			written = refused = 0;
@@ -917,6 +987,9 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unus
 	}
 	pthread_mutex_lock(&lock);
 	if (d->running != 0 && --d->running == 0) {
+		if (clock_running > 0) {
+			clock_running--;
+		}
 		if (d->object == OBJECT_CODEC) {
 			codec_close();
 		} else if (d->output != 0) {
@@ -933,7 +1006,6 @@ static OSStatus
 get_zero_time_stamp(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client,
     Float64 *sample_time, UInt64 *host_time, UInt64 *seed)
 {
-	Float64 ticks_per_period = ticks_per_frame * TIMESTAMP_PERIOD;
 	UInt64 now = mach_absolute_time();
 	struct device *d = device_of(object);
 
@@ -941,11 +1013,11 @@ get_zero_time_stamp(__unused AudioServerPlugInDriverRef driver, AudioObjectID ob
 		return kAudioHardwareBadObjectError;
 	}
 	pthread_mutex_lock(&lock);
-	while (now >= d->anchor + (UInt64)((Float64)(d->periods + 1) * ticks_per_period)) {
-		d->periods++;
+	if (period_ticks != 0 && now >= d->anchor) {
+		d->periods = (now - d->anchor) / period_ticks;
 	}
-	*sample_time = (Float64)d->periods * TIMESTAMP_PERIOD;
-	*host_time = d->anchor + (UInt64)((Float64)d->periods * ticks_per_period);
+	*sample_time = (Float64)(d->periods * TIMESTAMP_PERIOD);
+	*host_time = d->anchor + d->periods * period_ticks;
 	*seed = 1;
 	pthread_mutex_unlock(&lock);
 	return 0;

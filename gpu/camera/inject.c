@@ -81,7 +81,20 @@ static IMP original_audio_source_start;
 static BOOL
 audio_source_start(id self, SEL selector, id *error)
 {
+	static ptrdiff_t silence_off = -1;
+	static bool has_mic;
+	if (silence_off == -1) {
+		has_mic = access("/dev/hakios-mic", F_OK) == 0;
+		Ivar iv = class_getInstanceVariable(objc_getClass("BWAudioSourceNode"), "_silenceFramesFillingDisabled");
+		silence_off = iv ? ivar_getOffset(iv) : -2;
+	}
+	if (has_mic && silence_off >= 0) {
+		*(uint8_t *)((uintptr_t)self + (size_t)silence_off) = 1;
+	}
 	BOOL started = ((BOOL (*)(id, SEL, id *))original_audio_source_start)(self, selector, error);
+	if (has_mic && silence_off >= 0) {
+		*(uint8_t *)((uintptr_t)self + (size_t)silence_off) = 1;
+	}
 	id made = error != NULL ? *error : NULL;
 	static bool said;
 	if (started || made == NULL || ((long (*)(id, SEL))objc_msgSend)(made, sel_registerName("code")) != ERROR_NO_SUCH_THING) {
@@ -208,11 +221,15 @@ static void
 image_added(__unused const struct mach_header *header, __unused intptr_t slide)
 {
 	if (!generate_patched && objc_getClass("BWAudioSourceNode") != NULL) {
-		size_t length = 0;
-		const char *cache = (const char *)_dyld_get_shared_cache_range(&length);
 		generate_patched = true;
-		if (cache != NULL) {
-			patch_generate_samples((uintptr_t)cache - 0x180000000ul);
+		if (access("/dev/hakios-mic", F_OK) == 0) {
+			say("mediaserverd: /dev/hakios-mic present; keeping -[BWAudioSourceNode _generateSamples] active");
+		} else {
+			size_t length = 0;
+			const char *cache = (const char *)_dyld_get_shared_cache_range(&length);
+			if (cache != NULL) {
+				patch_generate_samples((uintptr_t)cache - 0x180000000ul);
+			}
 		}
 	}
 	for (size_t i = 0; i < sizeof(replacements) / sizeof(replacements[0]); i++) {
@@ -222,6 +239,10 @@ image_added(__unused const struct mach_header *header, __unused intptr_t slide)
 			continue;
 		}
 		r->done = true;
+		if (strcmp(r->selector, "_generateSamples") == 0 && access("/dev/hakios-mic", F_OK) == 0) {
+			r->done = true;
+			continue;
+		}
 		Method m = r->instance ? class_getInstanceMethod(cls, sel_registerName(r->selector)) :
 		    class_getClassMethod(cls, sel_registerName(r->selector));
 		if (m == NULL) {

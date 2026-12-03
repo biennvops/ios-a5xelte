@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #define HAKIOS_AUDIO_DEVICE    "/dev/hakios-audio"
+#define HAKIOS_MIC_DEVICE      "/dev/hakios-mic"
 
 /* The one format: 16-bit signed little-endian samples, left then right. */
 #define HAKIOS_AUDIO_RATE      48000
@@ -36,6 +37,8 @@ struct hakios_audio_volume {
 	uint32_t muted;
 };
 #define HAKIOS_AUDIO_SET_VOLUME _IOW('r', 1, struct hakios_audio_volume)
+#define HAKIOS_MIC_SET_GAIN     _IOW('r', 3, uint32_t)
+#define HAKIOS_MIC_SET_SOURCE   _IOW('r', 4, uint32_t)
 
 #ifdef KERNEL
 #include <stdbool.h>

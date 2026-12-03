@@ -1,0 +1,672 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 9faaab9..cec766b 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -5599,6 +5599,7 @@ ha_amp_write(uint8_t reg, uint8_t value)
+  */
+ static vm_offset_t ha_wdt;
+ static bool ha_serve;   /* heroaudio=3: for iOS, no test: no waits, no watchdog, and /dev/hakios-audio at the end */
++static volatile bool ha_serve_ready;
+ 
+ static void
+ ha_step(const char *what)
+@@ -5641,6 +5642,446 @@ static uint64_t ha_ring_lost, ha_ring_short;
+ static vm_offset_t ha_i2s;
+ static int ha_sleep_ev;
+ 
++/*
++ * /dev/hakios-mic (Compartment 3): CS47L91 DMIC/ADC -> LHPF -> AIF1TX1/2 -> Exynos8890 I2S0 RX (0x11440000).
++ * HakiosAudio.driver's "Codec" device opens /dev/hakios-mic O_RDONLY | O_NONBLOCK and reads 16-bit mono at 48 kHz.
++ */
++#define HAKIOS_MIC_SET_GAIN     _IOW('r', 3, uint32_t)
++#define HAKIOS_MIC_SET_SOURCE   _IOW('r', 4, uint32_t)
++
++#define HA_MIC_RING     32768u
++static LCK_GRP_DECLARE(ha_mic_grp, "herolte_mic");
++static LCK_MTX_DECLARE(ha_mic_mtx, &ha_mic_grp);
++static LCK_MTX_DECLARE(ha_mic_read_mtx, &ha_mic_grp);
++static int16_t ha_mic_ring[HA_MIC_RING];
++static volatile uint32_t ha_mic_in, ha_mic_out;
++/* ha_mic_state: 0 = off, 1 = active (ha_feed_thread drains RX), 2 = stopping */
++static volatile int ha_mic_state;
++static volatile bool ha_mic_draining;
++static bool ha_mic_wanted, ha_mic_first_word;
++static unsigned ha_mic_opens;
++static uint32_t ha_mic_mode;
++static uint32_t ha_mic_gain = 130;      /* mixer_gains.xml gain-recording-mic: 130 (+1.0 dB; 128 = 0 dB) */
++static uint32_t ha_mic_rxe_mask = 0;    /* I2SCON RX empty bit mask if known (0 = pace or I2SFIC) */
++static uint32_t ha_mic_rxfic_on = 0;    /* 1 = drain RX count from I2SFIC & 0x7f */
++static uint64_t ha_mic_pkts, ha_mic_lost, ha_mic_nonzero, ha_mic_full, ha_mic_empty_stops;
++static uint16_t ha_mic_peak;
++
++SYSCTL_UINT(_kern, OID_AUTO, herolte_mic_rxe, CTLFLAG_RW | CTLFLAG_LOCKED, &ha_mic_rxe_mask, 0,
++    "I2SCON RXFIFO_EMPTY mask (0 = disabled)");
++SYSCTL_UINT(_kern, OID_AUTO, herolte_mic_rxfic, CTLFLAG_RW | CTLFLAG_LOCKED, &ha_mic_rxfic_on, 0,
++    "Drain I2S0 RX FIFO using I2SFIC[6:0] count (0=off, 1=on)");
++
++static uint32_t
++ha_mic_clamp_gain(uint32_t g)
++{
++	return g > 192u ? 192u : g;
++}
++
++static void
++ha_mic_apply_gain_locked(uint32_t mode, uint32_t gain)
++{
++	uint16_t v = (uint16_t)(0x0200u | (gain & 0xffu)); /* IN_VU | unmute | volume */
++	if (mode == 2) {
++		ha_write(0x0311, v);
++	} else if (mode == 5 || mode == 7) {
++		ha_write(0x0321, v);
++	} else if (mode == 8) {
++		ha_write(0x0325, v);
++	} else if (mode == 9) {
++		ha_write(0x032d, v);
++	} else if (mode == 10) {
++		ha_write(0x0319, v);
++	} else if (mode == 6) {
++		ha_write(0x0315, v);
++		ha_write(0x0321, v);
++	} else {
++		ha_write(0x0315, (uint16_t)((mode == 3 ? 0x4200u : 0x0200u) | (gain & 0xffu)));
++	}
++}
++
++static void
++ha_mic_hw(bool on)
++{
++	uint32_t mode = ha_mic_mode;
++	uint32_t gain = ha_mic_clamp_gain(ha_mic_gain);
++	if (on) {
++		ha_write(0x0200, 0x0005);       /* MICVDD (CP2_ENA bit 0) on; 0x0213 stays 0x0444 (2.8V) */
++		hg_msleep(5);
++		if (mode == 10) {
++			ha_write(0x0218, 0x01ad); /* MICBIAS1 (2.8V) on */
++			hg_msleep(2);
++			ha_write(0x021c, 0x2223); /* MICBIAS1A on */
++			hg_msleep(2);
++		} else {
++			ha_write(0x0219, 0x006d); /* MICBIAS2 (1.8V) on */
++			hg_msleep(2);
++			/* MICBIAS2A (0x2223) for main/IN1R; 0x2233 enables both 2A & 2B for sub/3rd DMICs */
++			uint16_t mb2 = (mode >= 5 && mode <= 9) ? 0x2233u : 0x2223u;
++			ha_write(0x021e, mb2);
++			hg_msleep(2);
++		}
++		if (mode == 2) {
++			ha_write(0x0312, 0x0400);
++			ha_write(0x0310, 0x9480); /* IN1L HPF + Digital DMIC_SUP=MICBIAS2 */
++			ha_write(0x0311, (uint16_t)(0x0200u | gain)); /* IN1_VU + unmute + gain */
++			ha_write(0x0315, 0x0380); /* IN1R muted + VU */
++			ha_write(0x0320, 0x0000);
++			ha_write(0x0321, 0x0380);
++			ha_write(0x0300, 0x0002); /* IN1L enable */
++			ha_write(0x0ec0, 0x0000);
++			ha_write(0x0ec4, 0x0000);
++			ha_write(0x0700, 0x0010); /* AIF1TX1 = IN1L */
++			ha_write(0x0708, 0x0010); /* AIF1TX2 = IN1L */
++		} else if (mode == 5 || mode == 7 || mode == 8) {
++			ha_write(0x0310, 0x1480); /* restore IN1L_CONTROL default */
++			ha_write(0x0311, 0x0380);
++			ha_write(0x0314, 0x0080);
++			ha_write(0x0315, 0x0380);
++			ha_write(0x0322, 0x0400); /* IN3 OSR 1.536 MHz */
++			ha_write(0x0320, 0x9400); /* IN3L HPF + IN3_DMIC_SUP=MICBIAS2 + IN3_MODE=Digital */
++			ha_write(0x0324, 0x8000); /* IN3R HPF */
++			ha_write(0x0321, (uint16_t)(mode == 8 ? 0x0380u : (0x0200u | gain)));
++			ha_write(0x0325, (uint16_t)(mode == 8 ? (0x0200u | gain) : 0x0380u));
++			ha_write(0x0300, mode == 8 ? 0x0010 : 0x0020); /* IN3R (bit 4) / IN3L (bit 5) */
++			ha_write(0x0900, 0x0000);
++			ha_write(0x0ec0, 0x0000);
++			if (mode == 5) {
++				ha_write(0x0908, 0x0014); /* LHPF2 Input 1 = IN3L */
++				ha_write(0x0909, 0x0080); /* 0 dB */
++				ha_write(0x0ec4, 0x0003); /* LHPF2_1 ENA | High-pass */
++				ha_write(0x0700, 0x0061); /* AIF1TX1 = LHPF2 */
++				ha_write(0x0708, 0x0061); /* AIF1TX2 = LHPF2 */
++			} else {
++				uint16_t src = (mode == 8) ? 0x0015u : 0x0014u;
++				ha_write(0x0908, 0x0000);
++				ha_write(0x0ec4, 0x0000);
++				ha_write(0x0700, src);
++				ha_write(0x0708, src);
++			}
++		} else if (mode == 9) {
++			ha_write(0x0310, 0x1480);
++			ha_write(0x0311, 0x0380);
++			ha_write(0x0315, 0x0380);
++			ha_write(0x032a, 0x0400); /* IN4 OSR 1.536 MHz */
++			ha_write(0x0328, 0x1400); /* IN4_DMIC_SUP=MICBIAS2 + IN4_MODE=Digital */
++			ha_write(0x032c, 0x8000); /* IN4R HPF */
++			ha_write(0x032d, (uint16_t)(0x0200u | gain));
++			ha_write(0x0300, 0x0040); /* IN4R enable (bit 6) */
++			ha_write(0x0900, 0x0000);
++			ha_write(0x0908, 0x0017); /* LHPF2 Input 1 = IN4R */
++			ha_write(0x0909, 0x0080);
++			ha_write(0x0ec0, 0x0000);
++			ha_write(0x0ec4, 0x0003); /* LHPF2_1 ENA | High-pass */
++			ha_write(0x0700, 0x0061);
++			ha_write(0x0708, 0x0061);
++		} else if (mode == 10) {
++			ha_write(0x0310, 0x1480);
++			ha_write(0x0311, 0x0380);
++			ha_write(0x0315, 0x0380);
++			ha_write(0x0318, 0x4880); /* IN2L Mux B + Analog + 0 dB PGA */
++			ha_write(0x0319, (uint16_t)(0x0200u | gain));
++			ha_write(0x0300, 0x0008); /* IN2L enable (bit 3) */
++			ha_write(0x0900, 0x0012); /* LHPF1 Input 1 = IN2L */
++			ha_write(0x0901, 0x0080);
++			ha_write(0x0908, 0x0000);
++			ha_write(0x0ec0, 0x0003); /* LHPF1 ENA | High-pass */
++			ha_write(0x0ec4, 0x0000);
++			ha_write(0x0700, 0x0060);
++			ha_write(0x0708, 0x0060);
++		} else if (mode == 6) {
++			ha_write(0x0312, 0x0400);
++			ha_write(0x0310, 0x1480);
++			ha_write(0x0311, 0x0380);
++			ha_write(0x0314, 0x8080);
++			ha_write(0x0315, (uint16_t)(0x0200u | gain));
++			ha_write(0x0322, 0x0400);
++			ha_write(0x0320, 0x9400);
++			ha_write(0x0321, (uint16_t)(0x0200u | gain));
++			ha_write(0x0300, 0x0021); /* IN1R | IN3L enable */
++			ha_write(0x0900, 0x0011); /* LHPF1 Input 1 = IN1R */
++			ha_write(0x0901, 0x0080);
++			ha_write(0x0908, 0x0014); /* LHPF2 Input 1 = IN3L */
++			ha_write(0x0909, 0x0080);
++			ha_write(0x0ec0, 0x0003); /* LHPF1 ENA | High-pass */
++			ha_write(0x0ec4, 0x0003); /* LHPF2 ENA | High-pass */
++			ha_write(0x0700, 0x0060); /* AIF1TX1 = LHPF1 (bottom) */
++			ha_write(0x0708, 0x0061); /* AIF1TX2 = LHPF2 (top) */
++		} else {
++			ha_write(0x0312, mode == 4 ? 0x0500 : 0x0400); /* IN1 OSR 3.072 / 1.536 MHz */
++			ha_write(0x0310, 0x1480); /* ensure IN1L_DMIC_SUP=MICBIAS2, HPF off */
++			ha_write(0x0311, 0x0380); /* IN1L muted + IN1_VU */
++			ha_write(0x0314, 0x8080); /* IN1R HPF Switch=1, 0 dB */
++			ha_write(0x0315, (uint16_t)((mode == 3 ? 0x4200u : 0x0200u) | gain));
++			ha_write(0x0320, 0x0000);
++			ha_write(0x0321, 0x0380);
++			ha_write(0x0300, 0x0001); /* IN1R enable */
++			ha_write(0x0ec4, 0x0000);
++			ha_write(0x0908, 0x0000);
++			if (mode == 1) {
++				ha_write(0x0ec0, 0x0000);
++				ha_write(0x0900, 0x0000);
++				ha_write(0x0700, 0x0011); /* AIF1TX1 = IN1R bypass */
++				ha_write(0x0708, 0x0011); /* AIF1TX2 = IN1R bypass */
++			} else {
++				ha_write(0x0900, 0x0011); /* LHPF1 Input 1 = IN1R */
++				ha_write(0x0901, 0x0080); /* 0 dB */
++				ha_write(0x0ec0, 0x0003); /* LHPF1 ENA | High-pass */
++				ha_write(0x0700, 0x0060); /* AIF1TX1 = LHPF1 */
++				ha_write(0x0708, 0x0060); /* AIF1TX2 = LHPF1 */
++			}
++		}
++		ha_write(0x0519, 0x0003);       /* AIF1TX1 + AIF1TX2 enable */
++
++		hg_wr(ha_i2s, 0x08, (1u << 15) | (1u << 7)); /* FIC_TXFLUSH | FIC_RXFLUSH */
++		hg_wr(ha_i2s, 0x18, 1u << 7);   /* FICS_RXFLUSH */
++		delay(100);                     /* Samsung i2s.c holds flush 100 us */
++		hg_wr(ha_i2s, 0x08, 0);
++		hg_wr(ha_i2s, 0x18, 0);
++		uint32_t flush_con = hg_rd(ha_i2s, 0), flush_fic = hg_rd(ha_i2s, 8), flush_fics = hg_rd(ha_i2s, 0x18);
++		ha_mic_pkts = ha_mic_lost = ha_mic_nonzero = ha_mic_full = ha_mic_empty_stops = 0;
++		ha_mic_peak = 0;
++		ha_mic_first_word = false;
++		hg_wr(ha_i2s, 0x00, (1u << 31) | 1u); /* unpause RX (clear CON_RXCH_PAUSE bit 5) */
++		delay(500);
++		uint32_t pre_con = hg_rd(ha_i2s, 0), pre_fic = hg_rd(ha_i2s, 8), pre_fics = hg_rd(ha_i2s, 0x18);
++		uint32_t rx_w0 = hg_rd(ha_i2s, 0x14);
++		uint32_t post_con = hg_rd(ha_i2s, 0), post_fic = hg_rd(ha_i2s, 8);
++		__atomic_store_n(&ha_mic_state, 1, __ATOMIC_RELEASE);
++		thread_wakeup((event_t)&ha_sleep_ev);
++		printf("HEROLTE MIC: started mode=%u gain=%u flush=(%#x,%#x,%#x) pre=(%#x,%#x,%#x) rx0=%#x post=(%#x,%#x) mod=%#x\n",
++		    mode, gain, flush_con, flush_fic, flush_fics, pre_con, pre_fic, pre_fics, rx_w0, post_con, post_fic, hg_rd(ha_i2s, 4));
++	} else {
++		__atomic_store_n(&ha_mic_state, 2, __ATOMIC_RELEASE);
++		thread_wakeup((event_t)&ha_sleep_ev);
++		for (unsigned w = 0; w < 50 && __atomic_load_n(&ha_mic_draining, __ATOMIC_ACQUIRE); w++) {
++			hg_msleep(1);
++		}
++		if (ha_i2s) {
++			hg_wr(ha_i2s, 0x00, (1u << 31) | (1u << 5) | 1u); /* CON_RXCH_PAUSE (bit 5) */
++			hg_wr(ha_i2s, 0x08, 1u << 7);
++			hg_wr(ha_i2s, 0x18, 1u << 7);
++			delay(100);
++			hg_wr(ha_i2s, 0x08, 0);
++			hg_wr(ha_i2s, 0x18, 0);
++		}
++		ha_write(0x0519, 0x0000);
++		ha_write(0x0700, 0x0000);
++		ha_write(0x0708, 0x0000);
++		ha_write(0x0ec0, 0x0000);
++		ha_write(0x0ec4, 0x0000);
++		ha_write(0x0900, 0x0000);
++		ha_write(0x0908, 0x0000);
++		ha_write(0x0300, 0x0000);
++		ha_write(0x0310, 0x1480);
++		ha_write(0x0311, 0x0380);
++		ha_write(0x0314, 0x0080);
++		ha_write(0x0315, 0x0380);
++		ha_write(0x0318, 0x0880);
++		ha_write(0x0319, 0x0380);
++		ha_write(0x0320, 0x0000);
++		ha_write(0x0321, 0x0380);
++		ha_write(0x0324, 0x0000);
++		ha_write(0x0325, 0x0380);
++		ha_write(0x0328, 0x0000);
++		ha_write(0x032c, 0x0000);
++		ha_write(0x032d, 0x0380);
++		ha_write(0x021c, 0x2222);
++		ha_write(0x0218, 0x01ac);
++		ha_write(0x021e, 0x2222);
++		ha_write(0x0219, 0x006c);
++		ha_write(0x0200, 0x0004);
++		__atomic_store_n(&ha_mic_state, 0, __ATOMIC_RELEASE);
++		printf("HEROLTE MIC: stopped (%llu frames, %llu nz, peak %u, %llu lost, %llu full, %llu rxe)\n",
++		    ha_mic_pkts, ha_mic_nonzero, ha_mic_peak, ha_mic_lost, ha_mic_full, ha_mic_empty_stops);
++	}
++}
++
++static int
++ha_mic_mode_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	int value = (int)ha_mic_mode;
++	int err = sysctl_io_number(req, value, sizeof(value), &value, NULL);
++	if (err || !req->newptr) {
++		return err;
++	}
++	uint32_t next = (uint32_t)value;
++	if (next > 10u) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&ha_mic_mtx);
++	if (next != ha_mic_mode) {
++		ha_mic_mode = next;
++		if (ha_mic_opens > 0 && __atomic_load_n(&ha_serve_ready, __ATOMIC_ACQUIRE)) {
++			ha_mic_hw(false);
++			ha_mic_hw(true);
++		}
++	}
++	lck_mtx_unlock(&ha_mic_mtx);
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, herolte_mic_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    NULL, 0, ha_mic_mode_sysctl, "I",
++    "herolte CS47L91 mic route (0=IN1R, 1=bypass, 2=IN1L, 3=MuxB, 4=3M, 5=IN3L, 6=dual, 7=IN3L bypass, 8=IN3R, 9=IN4R, 10=IN2L)");
++
++static int
++ha_mic_jack_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	int value = -1;
++	if (__atomic_load_n(&ha_serve_ready, __ATOMIC_ACQUIRE)) {
++		lck_mtx_lock(&ha_mic_mtx);
++		uint16_t acc = 0, irq = 0;
++		if (ha_read(0x0293, &acc) && ha_read(0x1881, &irq)) {
++			value = ((int)irq << 16) | acc;
++		}
++		lck_mtx_unlock(&ha_mic_mtx);
++	}
++	return sysctl_io_number(req, value, sizeof(value), NULL, NULL);
++}
++SYSCTL_PROC(_kern, OID_AUTO, herolte_mic_jack, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, ha_mic_jack_sysctl, "I",
++    "herolte CS47L91 jack/accessory raw status (0x1881<<16 | 0x0293)");
++
++static int
++ha_mic_gain_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	int value = (int)ha_mic_gain;
++	int err = sysctl_io_number(req, value, sizeof(value), &value, NULL);
++	if (err || !req->newptr) {
++		return err;
++	}
++	if (value < 0) {
++		value = 0;
++	}
++	uint32_t next = ha_mic_clamp_gain((uint32_t)value);
++	lck_mtx_lock(&ha_mic_mtx);
++	ha_mic_gain = next;
++	if (ha_mic_opens > 0 && __atomic_load_n(&ha_serve_ready, __ATOMIC_ACQUIRE)) {
++		ha_mic_apply_gain_locked(ha_mic_mode, next);
++	}
++	lck_mtx_unlock(&ha_mic_mtx);
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, herolte_mic_gain, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    NULL, 0, ha_mic_gain_sysctl, "I",
++    "herolte CS47L91 mic digital volume (0..192, 128=0dB, default 130)");
++
++static int
++ha_mic_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	lck_mtx_lock(&ha_mic_mtx);
++	bool start = ha_mic_opens++ == 0;
++	ha_mic_wanted = true;
++	if (start) {
++		__atomic_store_n(&ha_mic_out, __atomic_load_n(&ha_mic_in, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
++	}
++	if (start && __atomic_load_n(&ha_serve_ready, __ATOMIC_ACQUIRE)) {
++		ha_mic_hw(true);
++	}
++	unsigned opens = ha_mic_opens;
++	lck_mtx_unlock(&ha_mic_mtx);
++	printf("HEROLTE MIC: /dev/hakios-mic opened by %s (opens=%u)\n", name, opens);
++	return 0;
++}
++
++static int
++ha_mic_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	lck_mtx_lock(&ha_mic_mtx);
++	if (ha_mic_opens > 0 && --ha_mic_opens == 0) {
++		ha_mic_wanted = false;
++		if (__atomic_load_n(&ha_serve_ready, __ATOMIC_ACQUIRE)) {
++			ha_mic_hw(false);
++		}
++	}
++	lck_mtx_unlock(&ha_mic_mtx);
++	return 0;
++}
++
++static int
++ha_mic_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, __unused struct proc *p)
++{
++	if (command == HAKIOS_MIC_SET_GAIN) {
++		uint32_t next = ha_mic_clamp_gain(*(const uint32_t *)data);
++		lck_mtx_lock(&ha_mic_mtx);
++		ha_mic_gain = next;
++		if (ha_mic_opens > 0 && __atomic_load_n(&ha_serve_ready, __ATOMIC_ACQUIRE)) {
++			ha_mic_apply_gain_locked(ha_mic_mode, next);
++		}
++		lck_mtx_unlock(&ha_mic_mtx);
++		return 0;
++	}
++	if (command == HAKIOS_MIC_SET_SOURCE) {
++		uint32_t src = *(const uint32_t *)data;
++		uint32_t next;
++		if (src == 'imic') {
++			next = 0;
++		} else if (src == 'tmic' || src == 'fmic' || src == 'smic' || src == 'umic' || src == 'lmic') {
++			next = 5;
++		} else if (src == 'emic') {
++			next = 10;
++		} else if (src == 'ster') {
++			next = 6;
++		} else {
++			return EINVAL;
++		}
++		lck_mtx_lock(&ha_mic_mtx);
++		if (next != ha_mic_mode) {
++			ha_mic_mode = next;
++			if (ha_mic_opens > 0 && __atomic_load_n(&ha_serve_ready, __ATOMIC_ACQUIRE)) {
++				ha_mic_hw(false);
++				ha_mic_hw(true);
++			}
++		}
++		lck_mtx_unlock(&ha_mic_mtx);
++		return 0;
++	}
++	return ENOTTY;
++}
++
++static int
++ha_mic_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	int16_t tmp[256];
++	int error = 0;
++	lck_mtx_lock(&ha_mic_read_mtx);
++	while (uio_resid(uio) >= 2) {
++		uint32_t in = __atomic_load_n(&ha_mic_in, __ATOMIC_ACQUIRE);
++		uint32_t out = __atomic_load_n(&ha_mic_out, __ATOMIC_RELAXED);
++		uint32_t avail = in - out;
++		if (avail == 0) {
++			break;
++		}
++		if (avail > HA_MIC_RING) {
++			out = in - HA_MIC_RING;
++			avail = HA_MIC_RING;
++		}
++		user_ssize_t want = uio_resid(uio) / 2;
++		uint32_t chunk = (uint32_t)(want < (user_ssize_t)avail ? want : (user_ssize_t)avail);
++		if (chunk > (uint32_t)(sizeof(tmp) / sizeof(tmp[0]))) {
++			chunk = (uint32_t)(sizeof(tmp) / sizeof(tmp[0]));
++		}
++		for (uint32_t i = 0; i < chunk; i++) {
++			tmp[i] = ha_mic_ring[(out + i) % HA_MIC_RING];
++		}
++		error = uiomove((caddr_t)tmp, (int)(chunk * 2), uio);
++		if (error) {
++			break;
++		}
++		__atomic_store_n(&ha_mic_out, out + chunk, __ATOMIC_RELEASE);
++	}
++	lck_mtx_unlock(&ha_mic_read_mtx);
++	return error;
++}
++
++static const struct cdevsw ha_mic_cdevsw = {
++	.d_open = ha_mic_open, .d_close = ha_mic_close, .d_read = ha_mic_read, .d_write = eno_rdwrt,
++	.d_ioctl = ha_mic_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
++	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
++};
++
+ static int
+ ha_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+ {
+@@ -5702,38 +6143,129 @@ static const struct cdevsw ha_cdevsw = {
+ static void
+ ha_feed_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+-	uint64_t last = mach_absolute_time(), told = last, played = 0;
++	uint64_t last_thirds = mach_absolute_time() * 3u;
++	uint64_t told = mach_absolute_time(), played = 0, tx_wait_at = 0;
++	bool tx_primed = false;
+ 	for (;;) {
+-		uint64_t now = mach_absolute_time();
+-		uint32_t due = (uint32_t)((now - last) * HA_RATE / 26000000u);
+-		last += (uint64_t)due * 26000000u / HA_RATE;
+-		due = due > HA_FIFO_BURST ? HA_FIFO_BURST : due;        /* a late wake-up is a gap, not a FIFO overrun */
++		uint64_t now = mach_absolute_time(), now_thirds = now * 3u;
++		uint32_t due = (uint32_t)((now_thirds - last_thirds) / 1625u); /* 26 MHz * 3 / 48 kHz = 1625 exact */
++		if (due > 4800u) {
++			due = HA_FIFO_BURST;
++			last_thirds = now_thirds;
++		} else {
++			if (due > 64u) {
++				due = 64u;
++			}
++			last_thirds += (uint64_t)due * 1625u;
++		}
++		bool mic_on = __atomic_load_n(&ha_mic_state, __ATOMIC_ACQUIRE) == 1;
+ 		uint32_t in = __atomic_load_n(&ha_ring_in, __ATOMIC_ACQUIRE), out = ha_ring_out;
+-		ha_ring_short += (in != out && in - out < due) ? 1 : 0;
+-		while (due-- && in != out) {
+-			hg_wr(ha_i2s, 0x10, ha_ring[out % HA_RING_FRAMES]);
+-			out++;
+-			played++;
++		uint32_t tx_avail = in - out;
++		if (tx_avail == 0) {
++			tx_primed = false;
++			tx_wait_at = 0;
++		} else if (!tx_primed) {
++			if (tx_wait_at == 0) {
++				tx_wait_at = now;
++			}
++			if (tx_avail >= 1536u || now - tx_wait_at >= 26000u * 12u) {
++				tx_primed = true;
++			}
++		}
++		uint32_t tx_n = due;
++		if (tx_primed && tx_avail < due) {
++			ha_ring_short++;
++		}
++		while (due--) {
++			if (hg_rd(ha_i2s, 0) & (1u << 8)) { /* CON_TXFIFO_FULL */
++				break;
++			}
++			if (tx_primed && in != out) {
++				hg_wr(ha_i2s, 0x10, ha_ring[out % HA_RING_FRAMES]);
++				out++;
++				played++;
++			} else if (mic_on) {
++				hg_wr(ha_i2s, 0x10, 0);
++			} else {
++				break;
++			}
+ 		}
+ 		ha_ring_out = out;
+-		if (now - told > 26000000u * 10u && played != 0) {
+-			printf("HEROLTE AUDIO: %llu frames played, %llu lost, %llu short; i2s con %#x fic %#x\n", played, ha_ring_lost, ha_ring_short,
++		if (mic_on) {
++			__atomic_store_n(&ha_mic_draining, true, __ATOMIC_RELEASE);
++			if (__atomic_load_n(&ha_mic_state, __ATOMIC_ACQUIRE) == 1) {
++				uint32_t con = hg_rd(ha_i2s, 0);
++				if (con & (1u << 9)) {
++					ha_mic_full++;
++				}
++				uint32_t rxe = ha_mic_rxe_mask;
++				uint32_t cnt = rxe ? 64u : (ha_mic_rxfic_on ? (hg_rd(ha_i2s, 8) & 0x7fu) : (tx_n > 64u ? 64u : tx_n));
++				if (cnt > 64u) {
++					cnt = 64u;
++				}
++				uint32_t min_in = __atomic_load_n(&ha_mic_in, __ATOMIC_RELAXED);
++				uint32_t min_out = __atomic_load_n(&ha_mic_out, __ATOMIC_ACQUIRE);
++				uint32_t mode = ha_mic_mode;
++				while (cnt--) {
++					if (rxe) {
++						uint32_t st = hg_rd(ha_i2s, 0);
++						if (st & rxe) {
++							ha_mic_empty_stops++;
++							break;
++						}
++					}
++					uint32_t w = hg_rd(ha_i2s, 0x14);
++					int16_t s_l = (int16_t)(w >> 16);
++					int16_t s_r = (int16_t)(w & 0xffffu);
++					int16_t smp = (mode == 6) ? (int16_t)(((int32_t)s_l + (int32_t)s_r) >> 1) : s_l;
++					if (!ha_mic_first_word && w != 0) {
++						ha_mic_first_word = true;
++						printf("HEROLTE MIC: first nonzero word %#x (L=%d R=%d) con=%#x fic=%#x\n",
++						    w, s_l, s_r, con, hg_rd(ha_i2s, 8));
++					}
++					if (smp != 0) {
++						ha_mic_nonzero++;
++					}
++					uint16_t abs_s = (uint16_t)(smp < 0 ? -smp : smp);
++					if (abs_s > ha_mic_peak) {
++						ha_mic_peak = abs_s;
++					}
++					if (min_in - min_out >= HA_MIC_RING) {
++						ha_mic_lost++;
++					} else {
++						ha_mic_ring[min_in % HA_MIC_RING] = smp;
++						min_in++;
++					}
++					ha_mic_pkts++;
++				}
++				if (min_in != ha_mic_in) {
++					__asm__ volatile ("dmb ish" ::: "memory");
++					__atomic_store_n(&ha_mic_in, min_in, __ATOMIC_RELEASE);
++				}
++			}
++			__atomic_store_n(&ha_mic_draining, false, __ATOMIC_RELEASE);
++		}
++		if (now - told > 26000000u * 10u && (played != 0 || mic_on)) {
++			printf("HEROLTE AUDIO: %llu frames played, %llu lost, %llu short; mic %llu (%llu nz peak %u rxe %llu); i2s con %#x fic %#x\n",
++			    played, ha_ring_lost, ha_ring_short, ha_mic_pkts, ha_mic_nonzero, ha_mic_peak, ha_mic_empty_stops,
+ 			    hg_rd(ha_i2s, 0), hg_rd(ha_i2s, 8));
+ 			told = now;
+ 			played = 0;
+ 		}
+-		if (in == out) {
++		if (in == out && !mic_on) {
+ 			(void)assert_wait((event_t)&ha_sleep_ev, THREAD_UNINT);
+-			if (__atomic_load_n(&ha_ring_in, __ATOMIC_ACQUIRE) != out) {
++			if (__atomic_load_n(&ha_ring_in, __ATOMIC_ACQUIRE) != out ||
++			    __atomic_load_n(&ha_mic_state, __ATOMIC_ACQUIRE) == 1) {
+ 				clear_wait(current_thread(), THREAD_AWAKENED);
+ 			} else {
+ 				(void)thread_block(THREAD_CONTINUE_NULL);
+-				last = mach_absolute_time();
+ 			}
++			last_thirds = mach_absolute_time() * 3u;
+ 		} else {
+ 			uint64_t deadline;
+ 			clock_interval_to_deadline(300, NSEC_PER_USEC, &deadline);
+-			(void)assert_wait_deadline(&ha_sleep_ev, THREAD_UNINT, deadline);
++			(void)assert_wait_deadline_with_leeway(&ha_sleep_ev, THREAD_UNINT,
++			    TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
+ 			(void)thread_block(THREAD_CONTINUE_NULL);
+ 		}
+ 	}
+@@ -5754,9 +6286,15 @@ ha_serve_start(vm_offset_t i2s)
+ 		a += (b * 1887) >> 15;
+ 		b -= (a * 1887) >> 15;
+ 	}
+-	if (kernel_thread_start_priority(ha_feed_thread, NULL, 90, &thread) == KERN_SUCCESS) {
++	if (kernel_thread_start_priority(ha_feed_thread, NULL, 92, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++	lck_mtx_lock(&ha_mic_mtx);
++	__atomic_store_n(&ha_serve_ready, true, __ATOMIC_RELEASE);
++	if (ha_mic_wanted) {
++		ha_mic_hw(true);
++	}
++	lck_mtx_unlock(&ha_mic_mtx);
+ 	printf("HEROLTE AUDIO: playing\n");
+ }
+ 
+@@ -5768,6 +6306,10 @@ ha_dev_make(void)
+ 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-audio") == NULL) {
+ 		printf("HEROLTE AUDIO: no /dev/hakios-audio\n");
+ 	}
++	int mic_major = cdevsw_add(-1, &ha_mic_cdevsw);
++	if (mic_major < 0 || devfs_make_node(makedev(mic_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-mic") == NULL) {
++		printf("HEROLTE AUDIO: no /dev/hakios-mic\n");
++	}
+ }
+ 
+ /* The I2S block is the codec's slave (CBM_CFM); its FIFO filled by hand for now. A sine at 440 Hz. */
+@@ -5829,17 +6371,17 @@ ha_tone(void)
+ 	hg_wr(i2s, 0x00, 1u << 31);             /* CON_RSTCLR: the block out of reset, Linux's QUIRK_NEED_RSTCLR. Until then a write stalls */
+ 	printf("HEROLTE AUDIO: i2s con %#x\n", hg_rd(i2s, 0));
+ 	ha_step("I2S flush");
+-	hg_wr(i2s, 0x08, 1u << 15);             /* FIC_TXFLUSH */
++	hg_wr(i2s, 0x08, (1u << 15) | (1u << 7)); /* FIC_TXFLUSH | FIC_RXFLUSH */
+ 	delay(10);
+ 	hg_wr(i2s, 0x08, 0);
+ 	ha_step("I2S mode");
+-	/* MOD (Exynos5430 layout), as lucky_arizona sets it: OPCLK from PCLK, CDCLK in, then slave; 16 bits, TX only */
+-	hg_wr(i2s, 0x04, (3u << 30) | (1u << 22));
++	/* MOD (Exynos8890 layout): OPCLK from PCLK, CDCLK in, then slave; 16 bits, TX+RX simultaneous (2 << 9) */
++	hg_wr(i2s, 0x04, (3u << 30) | (1u << 22) | (2u << 9));
+ 	printf("HEROLTE AUDIO: i2s mod %#x\n", hg_rd(i2s, 4));
+ 	ha_step("I2S slave");
+-	hg_wr(i2s, 0x04, (3u << 30) | (1u << 22) | (1u << 12));
++	hg_wr(i2s, 0x04, (3u << 30) | (1u << 22) | (1u << 12) | (2u << 9));
+ 	ha_step("I2S active");
+-	hg_wr(i2s, 0x00, (1u << 31) | 1u);      /* CON_ACTIVE */
++	hg_wr(i2s, 0x00, (1u << 31) | (1u << 5) | 1u); /* CON_ACTIVE | CON_RXCH_PAUSE (bit 5) until /dev/hakios-mic opens */
+ 	printf("HEROLTE AUDIO: i2s con %#x mod %#x fic %#x\n", hg_rd(i2s, 0), hg_rd(i2s, 4), hg_rd(i2s, 8));
+ 	if (ha_serve) {
+ 		ha_serve_start(i2s);
+@@ -5882,8 +6424,14 @@ hg_audio_thread(void *arg, __unused wait_result_t wr)
+ 		extern void herolte_haptic_start(void);         /* herolte_battery.c (0339) */
+ 		ha_dev_make();
+ 		herolte_haptic_start();
++		uint8_t probe_l30 = 0;
++		for (unsigned w = 0; w < 80 && !herolte_apm_pmic_read(0x5a, &probe_l30); w++) {
++			hg_msleep(250);
++		}
++		hg_msleep(500);
++	} else {
++		hg_msleep(20000);
+ 	}
+-	hg_msleep(20000);
+ 	vm_offset_t cmu = ml_io_map(HA_CMU_PA, 0x2000);
+ 	ha_pins = ml_io_map(HA_PINS_PA, 0x1000);
+ 	ha_spi = ml_io_map(HA_SPI_PA, 0x1000);
