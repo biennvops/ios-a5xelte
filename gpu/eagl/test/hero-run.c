@@ -390,40 +390,112 @@ migration_restore(void)
 /*
  * The services heronoexec refuses are relaunched by launchd every ten seconds for ever, and each try costs a good
  * part of a CPU (kernel_task and xpcproxy at 100% and more). launchd's own list of disabled jobs stops that from the
- * next boot on. DROP_DIR disabled.list, one job a line, adds to them with no new build: 41 at once left SpringBoard
- * waiting for ever behind a black screen, so which ones are safe is found by trying.
+ * next boot on. DROP_DIR disabled.list, one job a line, is the single source of truth; non-managed keys already in
+ * launchd's disabled.plist (stock/Nano) are preserved across updates.
  */
+#define DISABLED_PLIST "/private/var/db/com.apple.xpc.launchd/disabled.plist"
+#define DISABLED_MANAGED DROP_DIR "disabled.managed"
+
 static void
 disable_refused_jobs(void)
 {
-   static const char *const jobs[] = {
+   static const char *const legacy_jobs[] = {
       "com.apple.bluetoothd", "com.apple.ReportCrash", "com.apple.analyticsd", "com.apple.aggregated",
       "com.apple.homed", "com.apple.cloudd", "com.apple.searchd", "com.apple.voicemail.vmd",
    };
-   size_t count = sizeof(jobs) / sizeof(jobs[0]);
    mkdir("/private/var/db/com.apple.xpc.launchd", 0755);
-   FILE *f = fopen("/private/var/db/com.apple.xpc.launchd/disabled.plist", "w");
-   if (!f) {
-      herodrm_log("hero-run: cannot write launchd's disabled jobs");
-      return;
+   CFMutableDictionaryRef dict = NULL;
+   FILE *cur = fopen(DISABLED_PLIST, "rb");
+   if (cur) {
+      CFMutableDataRef data = CFDataCreateMutable(NULL, 0);
+      UInt8 chunk[16384];
+      size_t got;
+      while (data && (got = fread(chunk, 1, sizeof(chunk), cur)) > 0)
+         CFDataAppendBytes(data, chunk, (CFIndex)got);
+      fclose(cur);
+      if (data) {
+         dict = (CFMutableDictionaryRef)CFPropertyListCreateWithData(NULL, data,
+             kCFPropertyListMutableContainersAndLeaves, NULL, NULL);
+         CFRelease(data);
+         if (dict && CFGetTypeID(dict) != CFDictionaryGetTypeID()) {
+            CFRelease(dict);
+            dict = NULL;
+         }
+      }
    }
-   fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n", f);
-   for (size_t i = 0; i < count; i++)
-      fprintf(f, "\t<key>%s</key>\n\t<true/>\n", jobs[i]);
+   if (!dict)
+      dict = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+   FILE *prev = fopen(DISABLED_MANAGED, "r");
+   if (prev) {
+      char job[256];
+      while (fgets(job, sizeof(job), prev)) {
+         job[strcspn(job, " \t\r\n")] = 0;
+         if (!job[0])
+            continue;
+         CFStringRef k = CFStringCreateWithCString(NULL, job, kCFStringEncodingUTF8);
+         if (k) {
+            CFDictionaryRemoveValue(dict, k);
+            CFRelease(k);
+         }
+      }
+      fclose(prev);
+   } else {
+      for (size_t i = 0; i < sizeof(legacy_jobs) / sizeof(legacy_jobs[0]); i++) {
+         CFStringRef k = CFStringCreateWithCString(NULL, legacy_jobs[i], kCFStringEncodingUTF8);
+         if (k) {
+            CFDictionaryRemoveValue(dict, k);
+            CFRelease(k);
+         }
+      }
+   }
+
+   size_t managed = 0;
    FILE *extra = fopen(DROP_DIR "disabled.list", "r");
+   FILE *mf = fopen(DISABLED_MANAGED ".tmp", "w");
    char job[256];
    while (extra && fgets(job, sizeof(job), extra)) {
       job[strcspn(job, " \t\r\n")] = 0;
       if (job[0] && job[0] != '#') {
-         fprintf(f, "\t<key>%s</key>\n\t<true/>\n", job);
-         count++;
+         CFStringRef k = CFStringCreateWithCString(NULL, job, kCFStringEncodingUTF8);
+         if (k) {
+            CFDictionarySetValue(dict, k, kCFBooleanTrue);
+            CFRelease(k);
+            if (mf)
+               fprintf(mf, "%s\n", job);
+            managed++;
+         }
       }
    }
    if (extra)
       fclose(extra);
-   fputs("</dict>\n</plist>\n", f);
-   fclose(f);
-   herodrm_log("hero-run: %zu jobs in launchd's disabled list", count);
+   if (mf) {
+      fflush(mf);
+      fsync(fileno(mf));
+      fclose(mf);
+      rename(DISABLED_MANAGED ".tmp", DISABLED_MANAGED);
+   }
+
+   CFDataRef out = CFPropertyListCreateData(NULL, dict, kCFPropertyListXMLFormat_v1_0, 0, NULL);
+   CFIndex total = CFDictionaryGetCount(dict);
+   CFRelease(dict);
+   FILE *f = out ? fopen(DISABLED_PLIST ".tmp", "wb") : NULL;
+   int ok = f && fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), f) == (size_t)CFDataGetLength(out);
+   if (f) {
+      fflush(f);
+      fsync(fileno(f));
+      fclose(f);
+   }
+   if (out)
+      CFRelease(out);
+   if (!ok || rename(DISABLED_PLIST ".tmp", DISABLED_PLIST) != 0) {
+      unlink(DISABLED_PLIST ".tmp");
+      herodrm_log("hero-run: cannot write launchd's disabled jobs");
+      return;
+   }
+   chmod(DISABLED_PLIST, 0644);
+   sync();
+   herodrm_log("hero-run: %ld jobs in launchd's disabled list (%zu managed)", (long)total, managed);
 }
 
 /* In the census child, as root, before it becomes mobile. */
@@ -563,17 +635,26 @@ remove_mg_cache_once(void)
 }
 
 /*
- * BTAudioHALPlugin keeps asking the bluetoothd that heronoexec refuses, over XPC: on the S9 port that was most of
- * launchd's and half of mediaserverd's CPU (idle 460% -> 52% without it). Out of the way, from the next boot on.
+ * BTAudioHALPlugin used to ask the refused bluetoothd over XPC and burn CPU. Now that Bluetooth runs under
+ * bluetoothd.herolte, DROP_DIR btaudio.on restores BTAudioHALPlugin.driver into HAL/ (otherwise it stays in
+ * HAL.disabled/). Takes effect from the next mediaserverd start / next boot.
  */
 static void
 disable_bluetooth_audio(void)
 {
-   const char *from = "/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver";
-   if (access(from, F_OK) != 0)
+   const char *active = "/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver";
+   const char *disabled = "/System/Library/Audio/Plug-Ins/HAL.disabled/BTAudioHALPlugin.driver";
+   if (access(DROP_DIR "btaudio.on", F_OK) == 0) {
+      if (access(active, F_OK) != 0 && access(disabled, F_OK) == 0) {
+         int moved = rename(disabled, active);
+         herodrm_log("hero-run: BTAudioHALPlugin restored: %d", moved);
+      }
+      return;
+   }
+   if (access(active, F_OK) != 0)
       return;
    mkdir("/System/Library/Audio/Plug-Ins/HAL.disabled", 0755);
-   int moved = rename(from, "/System/Library/Audio/Plug-Ins/HAL.disabled/BTAudioHALPlugin.driver");
+   int moved = rename(active, disabled);
    herodrm_log("hero-run: BTAudioHALPlugin moved away: %d", moved);
 }
 
@@ -1191,12 +1272,9 @@ haptics_engine_probe(void)
    ((void (*)(id, SEL, id))objc_msgSend)(engine, sel_registerName("stopWithCompletionHandler:"), NULL);
 }
 
-static void *
-haptics_probe(__unused void *unused)
+static void
+haptics_probe_run(void)
 {
-   if (access(DROP_DIR "haptics.probe", F_OK) != 0)
-      return NULL;
-   sleep(60);
    void *mg = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_NOW);
    CFTypeRef (*copy_answer)(CFStringRef, CFDictionaryRef) = mg ? (CFTypeRef (*)(CFStringRef, CFDictionaryRef))dlsym(mg, "MGCopyAnswer") : NULL;
    static const char *keys[] = {
@@ -1226,6 +1304,15 @@ haptics_probe(__unused void *unused)
    }
    if (!play)
       herodrm_log("hero-run: haptics: no AudioServicesPlaySystemSound");
+}
+
+static void *
+haptics_probe(__unused void *unused)
+{
+   if (access(DROP_DIR "haptics.probe", F_OK) != 0)
+      return NULL;
+   sleep(60);
+   haptics_probe_run();
    return NULL;
 }
 
@@ -1290,6 +1377,18 @@ ssh_start(void)
 int
 main(int main_argc, char **main_argv)
 {
+   if (main_argc > 1 && strcmp(main_argv[1], "--sync-disabled") == 0) {
+      disable_refused_jobs();
+      return 0;
+   }
+   if (main_argc > 1 && strcmp(main_argv[1], "--sync-btaudio") == 0) {
+      disable_bluetooth_audio();
+      return 0;
+   }
+   if (main_argc > 1 && strcmp(main_argv[1], "--haptics-probe") == 0) {
+      haptics_probe_run();
+      return 0;
+   }
    chmod("/private/var/herolte", 0777);
    unlink("/private/var/herolte/wallpaper.off");
    if (access(DROP_DIR "poster.clean", F_OK) == 0) {

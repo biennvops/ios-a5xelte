@@ -38,12 +38,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('inp'); ap.add_argument('out')
     ap.add_argument('--only', type=int, default=len(EXTRA), help='use only the first N extra pieces')
+    ap.add_argument('--zc', action='store_true', help='reserve 0x94000000..0x97000000 for herozc=1 IOSurface pool')
     a = ap.parse_args()
     root, _ = adt.parse(open(a.inp, 'rb').read())
     chosen = next(c for c in root.children if c.name == 'chosen')
     base, = struct.unpack('<Q', chosen.prop('dram-base'))
     size, = struct.unpack('<Q', chosen.prop('dram-size'))
-    banks = [(base, size)] + [(s, e - s) for s, e in EXTRA[:a.only]]
+    extra_pieces = list(EXTRA)
+    if a.zc:
+        extra_pieces[0] = (0x97000000, 0xa0000000)
+        extra_pieces[1] = (0xa1000000, 0xb1000000)
+    banks = [(base, size)] + [(s, e - s) for s, e in extra_pieces[:a.only]]
     for b, n in banks:
         assert b % 0x4000 == 0 and n % 0x4000 == 0, hex(b)
     value = b''.join(struct.pack('<QQ', b, n) for b, n in banks)

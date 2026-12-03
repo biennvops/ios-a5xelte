@@ -19,7 +19,8 @@ com.apple.ap.promotedcontentd
 com.apple.amsengagementd
 com.apple.watchlistd
 com.apple.wifip2pd
-com.apple.coreduetd
-com.apple.SiriTTSService.TrialProxy
-com.apple.sirittsd
-com.apple.dasd
+com.apple.homed
+com.apple.cloudd
+com.apple.voicemail.vmd
+com.apple.driverkitd
+
