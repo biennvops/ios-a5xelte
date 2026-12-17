@@ -1,0 +1,381 @@
+diff --git a/bsd/dev/herolte_ufs.c b/bsd/dev/herolte_ufs.c
+index f091a46..75ca4ae 100644
+--- a/bsd/dev/herolte_ufs.c
++++ b/bsd/dev/herolte_ufs.c
+@@ -634,6 +634,54 @@ struct herolte_log_header {
+ };
+ 
+ static int herolte_log_chan;
++static uint64_t herolte_log_first;      /* block 0 of the log area once the thread runs, else 0 */
++static uint64_t herolte_log_seq;
++
++/*
++ * (0403, from upstream 9170) Write the whole console ring and header synchronously from the panic or
++ * shutdown/restart path (SweetPlatformExpert::haltRestart -> kPEPanicDiagnosticsDone / kPEHaltCPU / kPERestartCPU).
++ * Interrupts may be off: ufs_scsi() polls. Skips if herolte_ufs_lock is already held by another CPU.
++ */
++void herolte_log_flush_panic(void);
++
++void
++herolte_log_flush_panic(void)
++{
++	static int done;
++	if (herolte_log_first == 0 || done) {
++		return;
++	}
++	done = 1;
++	if (!lck_mtx_try_lock(&herolte_ufs_lock)) {
++		return;
++	}
++	const char *ring;
++	uint32_t rsize;
++	uint64_t log_total;
++	a5xelte_log_snapshot(&ring, &rsize, &log_total);
++	uint8_t *bounce = (uint8_t *)(su.dma + DMA_BOUNCE);
++	uint32_t nblk = rsize / UFS_BLOCK;
++	int error = 0;
++	for (uint32_t blk = 0; blk < nblk && !error;) {
++		uint32_t n = MIN((uint32_t)(BOUNCE_SIZE / UFS_BLOCK), nblk - blk);
++		memcpy(bounce, ring + (size_t)blk * UFS_BLOCK, (size_t)n * UFS_BLOCK);
++		error = ufs_write_blocks(herolte_log_first + 1 + blk, n);
++		blk += n;
++	}
++	if (!error) {
++		struct herolte_log_header h = {
++			.magic = { 'H', 'E', 'R', 'O', 'L', 'O', 'G', '1' },
++			.version = 1, .size = rsize, .total = log_total, .seq = herolte_log_seq + 1,
++		};
++		bzero(bounce, UFS_BLOCK);
++		memcpy(bounce, &h, sizeof(h));
++		error = ufs_write_blocks(herolte_log_first, 1);
++	}
++	if (!error) {
++		(void)ufs_sync_cache();
++	}
++	/* keep lock held: the system is going down and unlocking could wake threads */
++}
+ 
+ extern void sweet_usb_probe(void);
+ uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
+@@ -698,6 +746,7 @@ herolte_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 	a5xelte_log_snapshot(&ring, &rsize, &total);
+ 	uint64_t first = su.first_block + su.nblocks - (1 + rsize / UFS_BLOCK);
+ 	uint8_t *bounce = (uint8_t *)(su.dma + DMA_BOUNCE);
++	herolte_log_first = first;
+ 	printf("HEROLTE LOG: %u KiB ring at partition block %llu\n",
+ 	    rsize >> 10, first - su.first_block);
+ 	for (;;) {
+@@ -739,6 +788,9 @@ herolte_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 		if (!error) {
+ 			error = ufs_sync_cache();
+ 		}
++		if (!error) {
++			herolte_log_seq = seq;
++		}
+ 		lck_mtx_unlock(&herolte_ufs_lock);
+ 		if (error) {
+ 			printf("HEROLTE LOG: write failed (%d), stopping\n", error);
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index cec766b..0102597 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -4944,6 +4944,7 @@ hg_cpu_up(void)
+  * Boot-arg heropower=0: none of it. herotmu=0: the SoC's four TMUs are not read; by default they (BOOT DTB tmuctrl@1006x000, no clocks of their own)
+  * are read, nothing written, once a minute after the first two, for their calibration.
+  */
++static vm_offset_t hp_pmu;              /* mapped early in herolte_gpu_start(): nothing is mapped at halt time */
+ volatile uint64_t herolte_screen_off_at;
+ static volatile uint64_t hg_touch_boost_until;
+ static volatile uint64_t hg_wake_boost_until;
+@@ -5017,28 +5018,34 @@ hc_go(int want, int *have)
+ 	return true;
+ }
+ 
++void herolte_power_down(int restart);
++
+ static void
+ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	extern struct processor *cpu_to_processor(int cpu);
+ 	extern struct processor *thread_bind(struct processor *processor);
++	extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
+ 	/*
+-	 * (0331) The heat is the SoC's: the battery's TEMP stayed at 28.0 C for a whole session (boot-0330: written by the
+-	 * host on Android, not measured). The TMUs read fine (boot-0330) and are calibrated by their own fuses, two points
+-	 * as Samsung's exynos8890 data (25 and 85 C): TRIMINFO bits 7:0 the code at 25 C, 15:8 the code at 85 C; their
+-	 * CURRENT_TEMP, bits 7:0, gave 44-49 C with the UI running. herohot=N, 80 C by default, back under N - 10.
+-	 * herotmu=0: no TMU read at all (and no heat limit).
++	 * (0331/0354/0377/0403) SoC TMU thermal protection (9-bit Exynos7 fuses/readings):
++	 *   herowarm=76     Mongoose 1976 / 1664(+6) / 1456(+11) MHz
++	 *   herohot=92      Mongoose 728 MHz
++	 *   heroveryhot=96  take Mongoose out of recommended cores (A53-only), back under -8 C
++	 *   herocrit=105    emergency power off (3 readings in a row -> herolte_power_down(0))
++	 *   herotmu=0       disable TMU polling
+ 	 */
+-	uint32_t warm = 76, hot = 92, tmu_on = 1;
++	uint32_t warm = 76, hot = 92, veryhot = 96, crit = 105, tmu_on = 1;
+ 	PE_parse_boot_argn("herowarm", &warm, sizeof(warm));
+ 	PE_parse_boot_argn("herohot", &hot, sizeof(hot));
++	PE_parse_boot_argn("heroveryhot", &veryhot, sizeof(veryhot));
++	PE_parse_boot_argn("herocrit", &crit, sizeof(crit));
+ 	PE_parse_boot_argn("herotmu", &tmu_on, sizeof(tmu_on));
+ 	for (unsigned i = 0; i < 300 && !hc.saved; i++) {
+ 		hg_msleep(1000);
+ 	}
+-	if (!hc.saved) {
+-		printf("HEROLTE POWER: the Mongoose cluster's boot state was not saved: left as it is\n");
+-		return;
++	bool rates = hc.saved;
++	if (!rates) {
++		printf("HEROLTE POWER: the Mongoose cluster's boot state was not saved: rate left as it is, heat still watched\n");
+ 	}
+ 	/* (the rate is changed from an A53, as at boot) */
+ 	thread_bind(cpu_to_processor(0));
+@@ -5059,12 +5066,14 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			    sensors & (1u << i) ? "" : " (not used)");
+ 		}
+ 	}
+-	hc_full.mhz = hc.mhz;
+-	hc_full.m = hc.m;
+-	hc_full.volt = hc.volt;
+-	hc_full.promise = hc.promise;
+-	printf("HEROLTE POWER: Mongoose %u -> 1976(%uC) -> 1664(%uC) -> 1456(%uC) -> %u(%uC or idle/off)\n",
+-	    hc_full.mhz, warm, warm + 6, warm + 11, hp_boot_mhz(), hot);
++	if (rates) {
++		hc_full.mhz = hc.mhz;
++		hc_full.m = hc.m;
++		hc_full.volt = hc.volt;
++		hc_full.promise = hc.promise;
++	}
++	printf("HEROLTE POWER: Mongoose %u -> 1976(%uC) -> 1664(%uC) -> 1456(%uC) -> %u(%uC or idle/off), A53-only %uC, power-off %uC\n",
++	    hc_full.mhz, warm, warm + 6, warm + 11, hp_boot_mhz(), hot, veryhot, crit);
+ 	/*
+ 	 * Note FE 0469: herogov=1, a load governor. The big cores stayed at herocpu_mhz (high voltage) the whole time the
+ 	 * screen was on (heat; 2600 vs 2288 MHz made no difference to the UI, boot 19). Every 200 ms the four Mongoose
+@@ -5089,7 +5098,8 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 	if (gov) {
+ 		printf("HEROLTE POWER: governor on: Mongoose down after %u ms under %u%% busy, up over %u%%\n", gov_ms, gov_lo, gov_hi);
+ 	}
+-	int heat_step = 0, rate = 0;
++	int heat_step = 0, rate = 0, crit_n = 0;
++	bool hot_parked = false;
+ 	uint32_t poll_ms = 200;
+ 	uint64_t last_log = 0;
+ 	int top = -1000, seen_max = -1000;
+@@ -5117,6 +5127,12 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 		seen_max = top > seen_max ? top : seen_max;
+ 		herolte_soc_top_c = top;
+ 		if (top > -1000) {
++			crit_n = (crit > 0 && top >= (int)crit) ? crit_n + 1 : 0;
++			if (crit_n >= 3) {
++				printf("HEROLTE POWER: SoC %d C (big %d, little %d, GPU %d, ISP %d), at or over %u C: power off\n",
++				    top, c[0], c[1], c[2], c[3], crit);
++				herolte_power_down(0);
++			}
+ 			int w2 = (int)warm + 6, w3 = (int)warm + 11;
+ 			if (heat_step < 4 && top >= (int)hot) {
+ 				heat_step = 4;
+@@ -5135,6 +5151,15 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			} else if (heat_step == 1 && top < (int)warm - 6) {
+ 				heat_step = 0;
+ 			}
++			if (!hot_parked && veryhot > 0 && top >= (int)veryhot) {
++				hot_parked = true;
++				sched_perfcontrol_update_recommended_cores(0x0fu);
++				printf("HEROLTE POWER: very hot (%d C >= %u C): only A53s recommended\n", top, veryhot);
++			} else if (hot_parked && top < (int)veryhot - 8) {
++				hot_parked = false;
++				sched_perfcontrol_update_recommended_cores(0xffu);
++				printf("HEROLTE POWER: cooled (%d C): all eight cores recommended\n", top);
++			}
+ 		}
+ 		bool idle_low = false;
+ 		if (mngs_off_mask == 0xf0u) {
+@@ -5234,7 +5259,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			}
+ 		}
+ 		int want = ((screen_off && !wake_boost) || idle_low || heat_step >= 4) ? 4 : heat_step;
+-		if (!hc.broken && want != rate) {
++		if (rates && !hc.broken && want != rate) {
+ 			bool ok = hc_go(want, &rate);
+ 			gov_switches++;
+ 			if (!gov || screen_off || heat_step > 0 || gov_switches <= 10) {
+@@ -7285,6 +7310,48 @@ hg_bus_thread(__unused void *arg, __unused wait_result_t wr)
+ 	}
+ }
+ 
++/*
++ * (0403, from upstream 9195+9196) Real power off and restart on Exynos 8890 (herolte/hero2lte).
++ * Flushes HEROLOG1 first, then:
++ *   restart:   INFORM3 = 0, SWRESET = 1 (normal boot)
++ *   power off: clear PS_HOLD_CONTROL (PMU +0x330c bit 8) to drop PMIC rails; if still alive after 2 s
++ *              (charger/USB keeps PMIC rails up), write REBOOT_MODE_CHARGING (INFORM3 = 0x12345673) + SWRESET
++ *              so S-Boot enters Samsung's LPM charging screen instead of leaving a core running hot.
++ */
++void
++herolte_power_down(int restart)
++{
++	extern void herolte_log_flush_panic(void);
++	vm_offset_t pmu = hp_pmu;
++
++	printf("HEROLTE POWER: %s\n", restart ? "restart (SWRESET)" : "power off (PS_HOLD low)");
++	herolte_log_flush_panic();
++	if (pmu) {
++		__asm__ volatile ("dsb sy" ::: "memory");
++		if (restart) {
++			hg_wr(pmu, 0x80c, 0);                   /* INFORM3: clear reboot mode for normal boot */
++			__asm__ volatile ("dsb sy" ::: "memory");
++			hg_wr(pmu, 0x400, 1);                   /* SWRESET */
++		} else {
++			hg_wr(pmu, 0x330c, hg_rd(pmu, 0x330c) & ~(1u << 8));
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
++	uint64_t until = mach_absolute_time() + 2ull * 26000000ull;
++	while (mach_absolute_time() < until) {
++	}
++	if (!restart && pmu) {
++		hg_wr(pmu, 0x808, 0x12345678);          /* INFORM2 */
++		hg_wr(pmu, 0x80c, 0x12345673);          /* INFORM3: REBOOT_MODE_PREFIX | REBOOT_MODE_CHARGING */
++		__asm__ volatile ("dsb sy" ::: "memory");
++		hg_wr(pmu, 0x400, 1);                   /* SWRESET */
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
++	for (;;) {
++		__builtin_arm_wfi();
++	}
++}
++
+ /*
+  * Boot-arg herotwrp=SECONDS: after that long the phone restarts into recovery by itself, as Samsung's sec_reboot does
+  * for "reboot recovery", so that a test runs with nobody at the buttons. The log has its last flush first.
+@@ -8088,6 +8155,7 @@ herolte_gpu_probe(void)
+ 	thread_t thread;
+ 	uint32_t twrp = 0;
+ 
++	hp_pmu = ml_io_map(0x105c0000u, 0x4000);
+ 	hg_ect_capture();
+ 	PE_parse_boot_argn("herogpu_flush", &hg_flush_mode, sizeof(hg_flush_mode));
+ 	PE_parse_boot_argn("herogpu_sleep_us", &hg_sleep_us, sizeof(hg_sleep_us));
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index 7620c41..ce7f89e 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -124,7 +124,8 @@ sweet_top_cap(task_t task, const char *name)
+ 	}
+ 	bool widget = false;
+ 	for (const char *c = name; *c != '\0' && !widget; c++) {
+-		widget = strncmp(c, "Widge", 5) == 0;
++		widget = strncmp(c, "Wid", 3) == 0 ||
++		    strncmp(c, "Today", 5) == 0;
+ 	}
+ 	if (percent <= 0 || percent > 100 || !widget) {
+ 		return;
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index be4bd29..eb2bac3 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1819,6 +1819,17 @@ proc_handle_critical_exit(proc_t p, int rv)
+ 
+ 	proc_crash_coredump(p);
+ 
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	if (p == initproc) {
++		struct uthread *hut = get_bsdthread_info(current_thread());
++		if (p == current_proc() && hut != NULL) {
++			extern void sweet_crash_log(const char *, int, int, uint64_t, uint64_t);
++			sweet_crash_log(p->p_comm, proc_getpid(p), WTERMSIG(rv),
++			    ((uint64_t)hut->uu_exception << 32) | (uint32_t)hut->uu_code, hut->uu_subcode);
++		}
++	}
++#endif
++
+ 	sync(p, (void *)NULL, (int *)NULL);
+ 
+ 	if (p->p_exit_reason == OS_REASON_NULL) {
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index 193845f..1e00d55 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -10,6 +10,11 @@
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
+ 
++#if defined(HEROLTE)
++extern "C" void herolte_log_flush_panic(void);
++extern "C" void herolte_power_down(int restart);
++#endif
++
+ class SweetPlatformExpert : public IODTPlatformExpert {
+ 	OSDeclareDefaultStructors(SweetPlatformExpert);
+ 
+@@ -18,6 +23,7 @@ public:
+ 	void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
+ 	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
+ 	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
++	int haltRestart(unsigned int type) APPLE_KEXT_OVERRIDE;
+ };
+ 
+ OSDefineMetaClassAndStructors(SweetPlatformExpert, IODTPlatformExpert);
+@@ -54,6 +60,20 @@ SweetPlatformExpert::excludeList(void)
+ 	return "('chosen', 'defaults', 'cpus', 'options')";
+ }
+ 
++int
++SweetPlatformExpert::haltRestart(unsigned int type)
++{
++#if defined(HEROLTE)
++	if (type == kPEPanicDiagnosticsDone || type == kPEPanicRestartCPU || type == kPEPanicRestartCPUNoCallouts) {
++		herolte_log_flush_panic();
++	}
++	if (type == kPEHaltCPU || type == kPERestartCPU) {
++		herolte_power_down(type == kPERestartCPU);
++	}
++#endif
++	return IODTPlatformExpert::haltRestart(type);
++}
++
+ void
+ SweetPlatformExpert::processTopLevel(IORegistryEntry *root)
+ {
+diff --git a/iokit/Kernel/arm/HeroGPU.cpp b/iokit/Kernel/arm/HeroGPU.cpp
+index aaff679..2cd72dd 100644
+--- a/iokit/Kernel/arm/HeroGPU.cpp
++++ b/iokit/Kernel/arm/HeroGPU.cpp
+@@ -387,8 +387,15 @@ HeroGPU::start(IOService *provider)
+ 	if (accel) {
+ 		IOAcceleratorES *es = OSTypeAlloc(IOAcceleratorES);
+ 		if (es != NULL && es->init() && es->attach(this)) {
++			int metal = 1;
++			PE_parse_boot_argn("herometal", &metal, sizeof(metal));
++			if (metal) {
++				es->setProperty("MetalPluginName", "HeroMetal");
++				es->setProperty("MetalPluginClassName", "HeroMetalDevice");
++			}
+ 			es->registerService();
+-			IOLog("HEROGPU: IOAcceleratorES registered\n");
++			IOLog("HEROGPU: IOAcceleratorES registered%s\n",
++			    metal ? ", Metal plug-in HeroMetal.bundle" : "");
+ 		}
+ 		OSSafeReleaseNULL(es);
+ 	}
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index e4c15f2..b272e71 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -753,9 +753,15 @@ halt_all_cpus(boolean_t reboot)
+ 		printf("CPU halted\n");
+ 		PEHaltRestart(kPEHaltCPU);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	for (;;) {
++		__builtin_arm_wfi();
++	}
++#else
+ 	while (1) {
+ 		;
+ 	}
++#endif
+ }
+ 
+ __attribute__((noreturn))
