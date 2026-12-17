@@ -53,6 +53,6 @@ chmod 0755 /private/var/herolte/trollstore/trollstorehelper /private/var/herolte
 echo '$LDID_VER' > /private/var/herolte/trollstore/ldid.version
 /private/var/herolte/trollstore/trollstorehelper install-trollstore /private/var/herolte/trollstore/TrollStore.tar
 /private/var/herolte/trollstore/trollstorehelper install-ldid /private/var/herolte/trollstore/ldid '$LDID_VER'
-touch /private/var/herolte/trollstore/.installed
+: > /private/var/herolte/trollstore/.installed
 ls -la /private/var/containers/Bundle/Application/*/TrollStore.app/ 2>&1 || true"
 echo "Done! TrollStore + ldid installed on $TARGET."

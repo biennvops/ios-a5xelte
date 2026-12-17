@@ -1,0 +1,130 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index fe436ec..da27d8f 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -32,6 +32,7 @@
+ #include <sys/mount.h>
+ #include <sys/priv.h>
+ #include <sys/proc.h>
++#include <sys/sysctl.h>
+ #include <sys/systm.h>
+ #include <sys/ubc_internal.h>
+ #include <sys/vnode.h>
+@@ -557,6 +558,20 @@ static struct mac_policy_conf sweet_amfi_dyld_mac_conf = {
+ };
+ 
+ static mac_policy_handle_t sweet_amfi_dyld_mac_handle;
++
++/*
++ * (0406) Expose Developer Mode status for amfid / TrollStore / Settings on iOS 16:
++ * amfid queries security.mac.amfi.developer_mode_status and developer_mode_resolved
++ * as 8-byte uint64_t values (equal to 1 when Developer Mode is enabled).
++ */
++SYSCTL_DECL(_security_mac);
++SYSCTL_NODE(_security_mac, OID_AUTO, amfi, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "AMFI");
++static uint64_t sweet_amfi_dev_mode_status = 1;
++static uint64_t sweet_amfi_dev_mode_resolved = 1;
++SYSCTL_QUAD(_security_mac_amfi, OID_AUTO, developer_mode_status,
++    CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_amfi_dev_mode_status, "Developer Mode status");
++SYSCTL_QUAD(_security_mac_amfi, OID_AUTO, developer_mode_resolved,
++    CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_amfi_dev_mode_resolved, "Developer Mode resolved");
+ #endif
+ 
+ /* Called from bsd_init once MAC policies can register, before any exec. */
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index 1e00d55..fb4108d 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -9,10 +9,46 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
+ 
+ #if defined(HEROLTE)
+ extern "C" void herolte_log_flush_panic(void);
+ extern "C" void herolte_power_down(int restart);
++
++/*
++ * (0406) Minimal AppleMobileFileIntegrity service for amfid's Developer Mode XPC
++ * (selectors 11 = arm, 12 = disarm). Without it amfid aborts on armDeveloperMode.
++ */
++class AppleMobileFileIntegrity : public IOService {
++	OSDeclareDefaultStructors(AppleMobileFileIntegrity);
++};
++OSDefineMetaClassAndStructors(AppleMobileFileIntegrity, IOService);
++
++class AppleMobileFileIntegrityUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(AppleMobileFileIntegrityUserClient);
++public:
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(AppleMobileFileIntegrityUserClient, IOUserClient);
++
++IOReturn
++AppleMobileFileIntegrityUserClient::externalMethod(uint32_t selector,
++    IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
++    OSObject *target, void *reference)
++{
++	(void)args;
++	(void)dispatch;
++	(void)target;
++	(void)reference;
++	if (selector == 11 || selector == 12) {
++		IOLog("SWEET AMFI UC: developer mode selector %u -> OK\n", selector);
++		return kIOReturnSuccess;
++	}
++	IOLog("SWEET AMFI UC: unsupported selector %u\n", selector);
++	return kIOReturnUnsupported;
++}
+ #endif
+ 
+ class SweetPlatformExpert : public IODTPlatformExpert {
+@@ -40,6 +76,16 @@ SweetPlatformExpert::start(IOService *provider)
+ 		return false;
+ 	}
+ 	registerService();
++#if defined(HEROLTE)
++	{
++		AppleMobileFileIntegrity *amfi = OSTypeAlloc(AppleMobileFileIntegrity);
++		if (amfi != NULL && amfi->init() && amfi->attach(this)) {
++			amfi->setProperty(kIOUserClientClassKey, "AppleMobileFileIntegrityUserClient");
++			amfi->registerService();
++		}
++		OSSafeReleaseNULL(amfi);
++	}
++#endif
+ #if defined(A5XELTE)
+ 	IOLog("A5XELTE: platform expert registered\n");
+ #else
+@@ -100,6 +146,28 @@ SweetPlatformExpert::processTopLevel(IORegistryEntry *root)
+ 		createNubs(this, IODTFindMatchingEntries(armio, kIODTExclusive, "('gic')"));
+ 		armio->release();
+ 	}
++#if defined(HEROLTE)
++	/*
++	 * (0406) amfid queries IODeviceTree:/options -> security-mode-change-enable (OSData)
++	 * when checking Developer Mode status; without /options it dereferences NULL.
++	 */
++	IORegistryEntry *opts = root->childFromPath("options", gIODTPlane);
++	if (opts == NULL) {
++		opts = OSTypeAlloc(IORegistryEntry);
++		if (opts != NULL && opts->init((OSDictionary *)NULL)) {
++			opts->setName("options", gIODTPlane);
++			OSData *val = OSData::withBytes("true", 4);
++			if (val != NULL) {
++				opts->setProperty("security-mode-change-enable", val);
++				val->release();
++			}
++			opts->attachToParent(root, gIODTPlane);
++		}
++		OSSafeReleaseNULL(opts);
++	} else {
++		opts->release();
++	}
++#endif
+ }
+ 
+ /*
