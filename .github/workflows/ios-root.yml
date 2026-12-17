@@ -19,6 +19,18 @@ on:
       ios_version:
         description: iOS version
         default: "16.7.16"
+      trollstore_url:
+        description: URL of TrollStore.tar to bake into the image ("none" to skip)
+        required: false
+        default: "https://github.com/opa334/TrollStore/releases/download/2.1.1/TrollStore.tar"
+      ldid_url:
+        description: URL of opa334 ldid binary to bundle with TrollStore ("none" to skip)
+        required: false
+        default: "https://github.com/opa334/ldid/releases/download/v2.1.5-procursus7-new/ldid"
+      ldid_version:
+        description: Version string written to TrollStore's ldid.version
+        required: false
+        default: "v2.1.5-procursus7-new"
 
 permissions:
   contents: write
@@ -90,7 +102,23 @@ jobs:
           echo "root=$root"
           sudo env STAGE_ALL_APPS=1 STAGE_FULL=1 bash tools/a5xelte-stage-ios-root.sh "$os" "$sys" "$app" "$root"
           build=$(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' ipsw/BuildManifest.plist)
-          sudo bash tools/herolte-tune-ios-root.sh "$root" "$build"
+          ts_url="${{ inputs.trollstore_url }}"
+          [[ -z "$ts_url" ]] && ts_url="https://github.com/opa334/TrollStore/releases/download/2.1.1/TrollStore.tar"
+          ldid_url="${{ inputs.ldid_url }}"
+          [[ -z "$ldid_url" ]] && ldid_url="https://github.com/opa334/ldid/releases/download/v2.1.5-procursus7-new/ldid"
+          ldid_ver="${{ inputs.ldid_version || 'v2.1.5-procursus7-new' }}"
+          if [[ "$ts_url" != "none" ]]; then
+            curl -sfL "$ts_url" -o TrollStore.tar
+            if [[ "$ldid_url" != "none" ]]; then
+              curl -sfL "$ldid_url" -o ldid.bin
+              sudo env LDID_BIN="$PWD/ldid.bin" LDID_VERSION="$ldid_ver" \
+                bash tools/herolte-tune-ios-root.sh "$root" "$build" "$PWD/TrollStore.tar"
+            else
+              sudo bash tools/herolte-tune-ios-root.sh "$root" "$build" "$PWD/TrollStore.tar"
+            fi
+          else
+            sudo bash tools/herolte-tune-ios-root.sh "$root" "$build"
+          fi
           # the wallpapers' HEIC pictures as PNG (no HEVC decoder on the phone), and a copy for the drop zone
           sudo bash tools/herolte-wallpaper-png.sh "$root" "$PWD/wallout"
           sudo chown -R "$(id -u)" wallout

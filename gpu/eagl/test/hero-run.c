@@ -943,6 +943,80 @@ install_apps(void *unused)
    return NULL;
 }
 
+/*
+ * TrollStore baked into the root image by tools/install-app-to-root.py: staged under DROP_DIR trollstore/
+ * (TrollStore.tar, trollstorehelper, optional ldid + ldid.version). Running trollstorehelper install-trollstore
+ * once on first boot creates the real MCMAppContainer (com.opa334.TrollStore) so TrollStore's _trollStorePath()
+ * and ldid work, then marks .installed so subsequent boots skip it.
+ */
+#define TS_DIR DROP_DIR "trollstore/"
+
+static int
+run_ts_helper(char *const argv[], const char *log_path, int append)
+{
+   posix_spawn_file_actions_t fa;
+   posix_spawn_file_actions_init(&fa);
+   int oflags = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC);
+   posix_spawn_file_actions_addopen(&fa, 1, log_path, oflags, 0644);
+   posix_spawn_file_actions_adddup2(&fa, 1, 2);
+   pid_t pid = -1;
+   int status = 0;
+   int err = posix_spawn(&pid, argv[0], &fa, NULL, argv, environ);
+   posix_spawn_file_actions_destroy(&fa);
+   if (err != 0) {
+      herodrm_log("hero-run: trollstore: spawn %s %s failed: %d", argv[0], argv[1] ? argv[1] : "", err);
+      return -1;
+   }
+   waitpid(pid, &status, 0);
+   int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+   herodrm_log("hero-run: trollstore: %s exited %d (raw %#x)", argv[1] ? argv[1] : "", rc, status);
+   return rc;
+}
+
+static int
+install_trollstore_now(void)
+{
+   const char *helper = TS_DIR "trollstorehelper";
+   const char *tar = TS_DIR "TrollStore.tar";
+   const char *log = TS_DIR "install.log";
+   if (access(helper, X_OK) != 0 || access(tar, R_OK) != 0)
+      return 1;
+   char *ts_args[] = { (char *)helper, "install-trollstore", (char *)tar, NULL };
+   int rc = run_ts_helper(ts_args, log, 0);
+   if (rc != 0)
+      return rc;
+   const char *ldid = TS_DIR "ldid";
+   if (access(ldid, R_OK) == 0) {
+      char ver[128] = "v2.1.5-procursus7-new";
+      FILE *vf = fopen(TS_DIR "ldid.version", "r");
+      if (vf) {
+         if (fgets(ver, sizeof(ver), vf))
+            ver[strcspn(ver, "\r\n \t")] = 0;
+         fclose(vf);
+      }
+      if (!ver[0])
+         snprintf(ver, sizeof(ver), "v2.1.5-procursus7-new");
+      char *ld_args[] = { (char *)helper, "install-ldid", (char *)ldid, ver, NULL };
+      (void)run_ts_helper(ld_args, log, 1);
+   }
+   int fd = open(TS_DIR ".installed", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+   if (fd >= 0) {
+      fsync(fd);
+      close(fd);
+   }
+   return 0;
+}
+
+static void *
+install_trollstore_thread(void *unused)
+{
+   (void)unused;
+   for (int i = 0; i < 600 && !census_over; i++)
+      sleep(1);
+   (void)install_trollstore_now();
+   return NULL;
+}
+
 static int
 register_apps(int argc, char **argv)
 {
@@ -1410,6 +1484,9 @@ main(int main_argc, char **main_argv)
       haptics_probe_run();
       return 0;
    }
+   if (main_argc > 1 && strcmp(main_argv[1], "--install-trollstore") == 0) {
+      return install_trollstore_now();
+   }
    chmod("/private/var/herolte", 0777);
    unlink("/private/var/herolte/wallpaper.off");
    if (access(DROP_DIR "poster.clean", F_OK) == 0) {
@@ -1448,6 +1525,13 @@ main(int main_argc, char **main_argv)
    pthread_t apps;
    if (pthread_create(&apps, NULL, install_apps, NULL) == 0)
       pthread_detach(apps);
+   if (access(TS_DIR ".installed", F_OK) != 0 &&
+       access(TS_DIR "trollstorehelper", X_OK) == 0 &&
+       access(TS_DIR "TrollStore.tar", R_OK) == 0) {
+      pthread_t ts;
+      if (pthread_create(&ts, NULL, install_trollstore_thread, NULL) == 0)
+         pthread_detach(ts);
+   }
    pthread_t haptics;
    if (pthread_create(&haptics, NULL, haptics_probe, NULL) == 0)
       pthread_detach(haptics);

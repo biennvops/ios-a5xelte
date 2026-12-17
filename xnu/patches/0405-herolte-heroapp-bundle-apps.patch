@@ -1,0 +1,21 @@
+diff --git a/bsd/dev/herolte_gl.c b/bsd/dev/herolte_gl.c
+index f9ff52d..61cfa39 100644
+--- a/bsd/dev/herolte_gl.c
++++ b/bsd/dev/herolte_gl.c
+@@ -348,7 +348,15 @@ herolte_gl_env_base(const char *path, int pid, const char **extra, int max)
+ 	/* libheroapp.dylib in the drop zone goes into every application: their last words, and no OpenGL ES that jumps to 0. */
+ 	bool in_applications = false;
+ 	for (const char *p = path; p != NULL && (p = strchr(p, '/')) != NULL && !in_applications; p++) {
+-		in_applications = strncmp(p, "/Applications/", 14) == 0;
++		in_applications = strncmp(p, "/Applications/", 14) == 0 ||
++		    strncmp(p, "/Bundle/Application/", 20) == 0;
++	}
++	if (in_applications && path != NULL) {
++		const char *base = strrchr(path, '/');
++		base = base ? base + 1 : path;
++		if (strcmp(base, "trollstorehelper") == 0 || strcmp(base, "ldid") == 0) {
++			in_applications = false;
++		}
+ 	}
+ 	/*
+ 	 * ...and the poster extensions of the frameworks (CollectionsPoster draws iOS's own wallpapers, and dies with only

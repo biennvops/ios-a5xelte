@@ -12,14 +12,23 @@
 #     watchdog (it blocks in CoreTelephony without CommCenter).
 #   - Setup marked complete (donor image v14), no cloud configuration UI.
 #   - /private/var/containers skeleton (on iOS it lives on the data volume).
+# Extra arguments are apps to bake into /Applications (e.g. TrollStore): an
+# .app folder, .ipa or .tar(.gz), validated and installed by
+# tools/install-app-to-root.py (plain arm64, not FairPlay-encrypted).
 set -euo pipefail
 
-if [[ $# != 2 || ${EUID} != 0 ]]; then
-    echo "usage (as root): $0 HFSX_MOUNT BUILD" >&2
+if [[ $# -lt 2 || ${EUID} != 0 ]]; then
+    echo "usage (as root): $0 HFSX_MOUNT BUILD [APP.app|APP.ipa|APP.tar[.gz] ...]" >&2
     exit 2
 fi
 root=$1 build=$2
 [[ -f "$root/sbin/launchd" ]] || { echo "not a staged root: $root" >&2; exit 1; }
+for app in "${@:3}"; do
+    extra=()
+    [[ -n "${LDID_BIN:-}" ]] && extra+=(--ldid "$LDID_BIN")
+    [[ -n "${LDID_VERSION:-}" ]] && extra+=(--ldid-version "$LDID_VERSION")
+    /usr/bin/python3 "$(dirname "$0")/install-app-to-root.py" "$root" "$app" "${extra[@]}"
+done
 
 prefs="$root/private/var/mobile/Library/Preferences"
 install -d -o 501 -g 501 -m 0755 "$root/private/var/mobile" \

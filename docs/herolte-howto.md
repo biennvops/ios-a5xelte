@@ -156,6 +156,35 @@ servers; `herolte-drop.py` refuses them, as it refuses binaries without
 plain arm64 code (arm64e only). The App Store app itself cannot sign in or
 install anything on this port. The package holds 128 MiB in all.
 
+To ship TrollStore (or any other plain-`arm64`, non-encrypted `.app`/`.ipa`/`.tar`)
+inside a fresh root image so it survives a wiped drop package, pass it to the
+tuning step:
+
+```sh
+sudo env LDID_BIN=/path/to/ldid LDID_VERSION=v2.1.5-procursus7-new \
+  bash tools/herolte-tune-ios-root.sh /mnt/iosroot 20H392 TrollStore.tar
+```
+
+The `ios-root` workflow now bakes TrollStore 2.1.1 + `opa334/ldid` by default
+(set `trollstore_url: none` to skip). Because TrollStore looks up its own
+`MCMAppContainer` (`com.opa334.TrollStore`), `install-app-to-root.py` stages
+`TrollStore.tar`, `trollstorehelper`, and `ldid` under
+`/private/var/herolte/trollstore/` and `hero-run` registers them on first boot
+via `trollstorehelper install-trollstore` + `install-ldid`.
+
+To install TrollStore + `ldid` directly onto an already-flashed phone over SSH
+(no root reflash needed), run:
+
+```sh
+bash tools/hero2lte-install-trollstore.sh [root@192.168.7.2]
+```
+
+Every Mach-O inside sideloaded IPAs must include a plain `arm64` slice (no
+`arm64e`-only or FairPlay-encrypted App Store binaries). Because the kernel
+runs with `cs_enforcement_disable=1`, TrollStore-installed apps launch even on
+iOS 16.7.16 (and `xnu 0405` injects `libheroapp.dylib` into apps under
+`/Bundle/Application/` as well as `/Applications/`).
+
 `lib/libheroeagl.dylib` is **`libhakiosgl.dylib`** of the artifact: with
 `herogl=1` the kernel puts HakiOS's EAGL bridge into backboardd under that
 name.
