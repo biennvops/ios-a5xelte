@@ -307,6 +307,9 @@ media_image_added(const struct mach_header *header, intptr_t slide)
 __attribute__((constructor)) static void
 install(void)
 {
+   if (access("/private/var/herolte/heroapp.off", F_OK) == 0) {
+      return;
+   }
    /*
     * The front camera's capture device (gpu/camera, libnotefecam.dylib; the Note FE port's 0458) in mediaserverd only,
     * with the drop zone's cam.media = 1. hero-run makes /dev/hakios-camera (kern.notefe_cam=7) and restarts mediaserverd.

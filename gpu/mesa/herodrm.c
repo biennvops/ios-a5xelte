@@ -15,6 +15,7 @@
  * every call to the kernel log.
  */
 #include <errno.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -453,6 +454,22 @@ create_bo(struct drm_panfrost_create_bo *req)
       herodrm_log("CREATE_BO %llu bytes (flags 0x%x) failed: 0x%x",
                   (unsigned long long)size, req->flags, kr);
       return fail(ENOMEM);
+   }
+   {
+      static int trace = -1;
+      static unsigned made;
+      if (trace < 0)
+         trace = access("/private/var/herolte/herodrm.trace", F_OK) == 0;
+      made++;
+      if (trace && made >= 300 && made < 304) {
+         void *frames[16];
+         int n = backtrace(frames, 16);
+         char **names = backtrace_symbols(frames, n);
+         herodrm_log("CREATE_BO trace #%u: %llu bytes, flags 0x%x", made, (unsigned long long)size, req->flags);
+         for (int i = 1; names && i < n; i++)
+            herodrm_log("  %s", names[i]);
+         free(names);
+      }
    }
    req->handle = u;
    req->offset = out[1];
