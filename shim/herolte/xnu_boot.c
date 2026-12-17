@@ -25,8 +25,12 @@
 #define BOOT_LINE_LENGTH 608
 #define FAIL_DELAY_S 5U
 #define GPA0_DAT_PA 0x10580004UL
+#define GPA2_DAT_PA 0x10580044UL
 #define APM_PMU_PA  0x105c0000UL
 #define APM_SRAM_PA 0x11200000UL
+#define GPD1_PA     0x136d0040UL
+#define HSI2C1_PA   0x13650000UL
+#define CNT_FREQ    26000000ULL
 #if __has_include("out/apm_fw.h")
 #include "out/apm_fw.h"
 #define HAVE_APM_FW 1
@@ -117,6 +121,267 @@ static uint64_t counter(void)
     return value;
 }
 
+static void delay_us(uint64_t us)
+{
+    uint64_t ticks = us * 26ULL;
+    uint64_t t0 = counter();
+    while (counter() - t0 < ticks)
+        ;
+}
+
+static int has_substr(const char *hay, const char *needle)
+{
+    for (unsigned i = 0; hay[i]; ++i) {
+        unsigned j = 0;
+        while (needle[j] && hay[i + j] == needle[j])
+            ++j;
+        if (!needle[j])
+            return 1;
+    }
+    return 0;
+}
+
+static void i2c1_init(void)
+{
+    volatile uint32_t *gpd1 = (volatile uint32_t *)GPD1_PA;
+    volatile uint32_t *i2c = (volatile uint32_t *)HSI2C1_PA;
+    gpd1[8 / 4] &= ~0xf0U;
+    gpd1[0 / 4] = (gpd1[0 / 4] & ~0xff00U) | 0x2200U;
+    i2c[0x00 / 4] = 0x80000009U;
+    i2c[0x00 / 4] = 0x00000009U;
+    i2c[0x48 / 4] = 0;
+    i2c[0x60 / 4] = 0x78787800U;
+    i2c[0x64 / 4] = 0x3c007878U;
+    i2c[0x68 / 4] = 0x000100f0U;
+    i2c[0x6c / 4] = 0x3cU;
+    i2c[0x08 / 4] = 0xfU;
+    i2c[0x40 / 4] = 0x80000000U;
+    i2c[0x20 / 4] = 0;
+    __asm__ volatile("dsb sy" : : : "memory");
+}
+
+static int i2c1_msg(uint8_t addr, int receive, uint8_t *bytes, unsigned count, int stop)
+{
+    volatile uint32_t *i2c = (volatile uint32_t *)HSI2C1_PA;
+    int xfer_done = 0;
+    unsigned done = 0;
+
+    i2c[0x24 / 4] = i2c[0x24 / 4];
+    i2c[0x04 / 4] = 3U | (receive ? (1U << 4) : (1U << 16));
+    i2c[0x70 / 4] = (uint32_t)addr << 10;
+    i2c[0x00 / 4] = 9U | (receive ? 0x40U : 0x80U);
+    i2c[0x20 / 4] = 0xf80U | (receive ? 0x42U : 1U);
+    i2c[0x44 / 4] = count | (receive ? 0x10000U : 0U) | (stop ? 0x20000U : 0U) | 0x80000000U;
+    for (unsigned us = 0; us < 20000; ++us) {
+        uint32_t irq = i2c[0x24 / 4];
+        if (irq)
+            i2c[0x24 / 4] = irq;
+        if (irq & 0xf00U)
+            break;
+        if (irq & 0x80U)
+            xfer_done = 1;
+        if (receive) {
+            while (done < count && ((i2c[0x0c / 4] >> 16) & 0x7fU))
+                bytes[done++] = (uint8_t)i2c[0x38 / 4];
+        } else {
+            while (done < count && !(i2c[0x0c / 4] & (1U << 7)))
+                i2c[0x34 / 4] = bytes[done++];
+        }
+        if (done == count && (xfer_done || (receive && stop))) {
+            i2c[0x20 / 4] = 0;
+            if (!stop)
+                return 1;
+            for (unsigned n = 0; n < 10000; ++n) {
+                if (!(i2c[0x50 / 4] & (1U << 17)))
+                    return 1;
+                delay_us(1);
+            }
+            break;
+        }
+        delay_us(1);
+    }
+    i2c[0x20 / 4] = 0;
+    i2c1_init();
+    return 0;
+}
+
+static int i2c1_read(uint8_t addr, uint8_t reg, uint8_t *out, unsigned len)
+{
+    for (unsigned a = 0; a < 3; ++a) {
+        uint8_t r = reg;
+        if (i2c1_msg(addr, 0, &r, 1, 0) && i2c1_msg(addr, 1, out, len, 1))
+            return 1;
+        delay_us(500);
+    }
+    return 0;
+}
+
+static int i2c1_write1(uint8_t addr, uint8_t reg, uint8_t val)
+{
+    uint8_t b[2] = { reg, val };
+    for (unsigned a = 0; a < 3; ++a) {
+        if (i2c1_msg(addr, 0, b, 2, 1))
+            return 1;
+        delay_us(500);
+    }
+    return 0;
+}
+
+static unsigned append_str(char *dst, unsigned pos, const char *s)
+{
+    while (*s && pos < 38)
+        dst[pos++] = *s++;
+    dst[pos] = 0;
+    return pos;
+}
+
+static unsigned append_u32(char *dst, unsigned pos, uint32_t v)
+{
+    char tmp[12];
+    unsigned n = 0;
+    if (v == 0)
+        tmp[n++] = '0';
+    else
+        while (v && n < 10) {
+            tmp[n++] = (char)('0' + (v % 10U));
+            v /= 10U;
+        }
+    while (n && pos < 38)
+        dst[pos++] = tmp[--n];
+    dst[pos] = 0;
+    return pos;
+}
+
+static void charger_draw(void)
+{
+    uint8_t b[2];
+    char line[40];
+    unsigned n;
+
+    hero_fb_clear();
+    hero_fb_text(1, "OFFLINE CHARGING");
+
+    if (i2c1_read(0x36U, 0x06U, b, 2)) {
+        uint32_t raw = (uint32_t)b[0] | ((uint32_t)b[1] << 8);
+        uint32_t pct = (raw * 100000U) / (256U * 990U);
+        if (pct > 100U) pct = 100U;
+        n = append_str(line, 0, "BATTERY  ");
+        n = append_u32(line, n, pct);
+        append_str(line, n, "%");
+        hero_fb_text(3, line);
+    }
+    if (i2c1_read(0x36U, 0x09U, b, 2)) {
+        uint32_t raw = (uint32_t)b[0] | ((uint32_t)b[1] << 8);
+        uint32_t mv = (uint32_t)(((uint64_t)raw * 78125ULL) / 1000000ULL);
+        n = append_str(line, 0, "VOLTAGE  ");
+        n = append_u32(line, n, mv);
+        append_str(line, n, " MV");
+        hero_fb_text(4, line);
+    }
+    if (i2c1_read(0x36U, 0x0aU, b, 2)) {
+        int32_t raw = (int16_t)((uint16_t)b[0] | ((uint16_t)b[1] << 8));
+        int32_t ma = (raw * 15625) / 100000;
+        n = append_str(line, 0, "CURRENT  ");
+        if (ma < 0) {
+            n = append_str(line, n, "-");
+            ma = -ma;
+        } else {
+            n = append_str(line, n, "+");
+        }
+        n = append_u32(line, n, (uint32_t)ma);
+        append_str(line, n, " MA");
+        hero_fb_text(5, line);
+    }
+    hero_fb_text(7, "HOLD POWER 2S TO BOOT");
+    hero_fb_text(8, "HOLD VOL UP FOR TWRP");
+}
+
+/*
+ * Offline low-power charging loop (1 core at boot clock, OLED blanked after 5 s).
+ * Returns 1 to boot iOS (Power held ~1.5 s), 0 to reboot into TWRP (Vol+ held),
+ * or powers completely off (PS_HOLD low) if the charger cable is unplugged.
+ */
+static int hero_charger_mode(void)
+{
+    volatile uint32_t *pmu = (volatile uint32_t *)APM_PMU_PA;
+    uint8_t d0 = 0, c0 = 0, c6 = 0, c9 = 0;
+
+    /* Ensure MAX77854 keeps charging with WDT disabled and 1500 mA input limit. */
+    if (i2c1_read(0x69U, 0xbdU, &c6, 1))
+        (void)i2c1_write1(0x69U, 0xbdU, (uint8_t)((c6 | 0x0cU) | 0x01U));
+    if (i2c1_read(0x69U, 0xb7U, &c0, 1))
+        (void)i2c1_write1(0x69U, 0xb7U, 0x05U);
+    if (i2c1_read(0x69U, 0xc0U, &c9, 1) && (c9 & 0x7fU) < 0x2dU)
+        (void)i2c1_write1(0x69U, 0xc0U, (uint8_t)((c9 & 0x80U) | 0x2dU));
+
+    charger_draw();
+    int screen_on = 1;
+    uint64_t screen_t0 = counter();
+    uint64_t last_chg = screen_t0;
+    unsigned pwr_ticks = 0;
+    unsigned unplugged = 0;
+    int prev_tap = 0;
+
+    for (;;) {
+        delay_us(100000); /* 100 ms */
+        uint32_t gpa0 = *(volatile uint32_t *)GPA0_DAT_PA;
+        uint32_t gpa2 = *(volatile uint32_t *)GPA2_DAT_PA;
+        int volup = (gpa0 & (1U << 3)) == 0;
+        int home  = (gpa0 & (1U << 5)) == 0;
+        int pwr   = (gpa2 & (1U << 4)) == 0;
+
+        if (volup)
+            return 0; /* -> TWRP */
+
+        if (pwr) {
+            if (++pwr_ticks >= 15U) { /* ~1.5 s continuous Power hold */
+                hero_fb_clear();
+                hero_fb_text(1, "BOOTING IOS...");
+                return 1;
+            }
+        } else {
+            pwr_ticks = 0;
+        }
+
+        int tap = pwr || home;
+        if (tap && !prev_tap) {
+            charger_draw();
+            screen_on = 1;
+            screen_t0 = counter();
+        }
+        prev_tap = tap;
+
+        uint64_t now = counter();
+        if (screen_on && (now - screen_t0) >= 5ULL * CNT_FREQ) {
+            hero_fb_clear();
+            screen_on = 0;
+        }
+        if ((now - last_chg) >= 2ULL * CNT_FREQ) {
+            last_chg = now;
+            if (i2c1_read(0x69U, 0xb3U, &d0, 1)) {
+                if (((d0 >> 5) & 3U) != 3U) {
+                    if (++unplugged >= 2U) {
+                        hero_fb_clear();
+                        pmu[0x808 / 4] = 0;
+                        pmu[0x80c / 4] = 0;
+                        __asm__ volatile("dsb sy" : : : "memory");
+                        pmu[0x330c / 4] &= ~(1U << 8);
+                        __asm__ volatile("dsb sy" : : : "memory");
+                        for (;;)
+                            __asm__ volatile("wfi");
+                    }
+                } else {
+                    unplugged = 0;
+                    if (i2c1_read(0x69U, 0xbdU, &c6, 1))
+                        (void)i2c1_write1(0x69U, 0xbdU, (uint8_t)(c6 | 0x0dU));
+                }
+            }
+            if (screen_on)
+                charger_draw();
+        }
+    }
+}
+
 /* Show why the loader stopped, give time for a photo, then request TWRP. */
 static uintptr_t fail(volatile uint64_t *log, int64_t step, const char *why)
 {
@@ -147,30 +412,34 @@ uintptr_t hero_prepare_xnu(uintptr_t fdt, volatile uint64_t *log, uint64_t el, u
         return 0;
     }
     /* Switch MAX77854 MUIC (0x25 on HSI2C_1 0x13650000, GPD1-2/3) to USB_AP (reg 0x0c = 0x49). */
-    volatile uint32_t *gpd1 = (volatile uint32_t *)0x136d0040UL;
-    volatile uint32_t *i2c1 = (volatile uint32_t *)0x13650000UL;
-    gpd1[8 / 4] &= ~0xf0U;
-    gpd1[0 / 4] = (gpd1[0 / 4] & ~0xff00U) | 0x2200U;
-    i2c1[0x00 / 4] = 0x80000009U;
-    i2c1[0x00 / 4] = 0x00000009U;
-    i2c1[0x48 / 4] = 0;
-    i2c1[0x60 / 4] = 0x78787800U;
-    i2c1[0x64 / 4] = 0x3c007878U;
-    i2c1[0x68 / 4] = 0x000100f0U;
-    i2c1[0x6c / 4] = 0x3cU;
-    i2c1[0x08 / 4] = 0xfU;
-    i2c1[0x40 / 4] = 0x80000000U;
-    i2c1[0x20 / 4] = 0;
-    i2c1[0x24 / 4] = i2c1[0x24 / 4];
-    i2c1[0x04 / 4] = 3U | (1U << 16);
-    i2c1[0x70 / 4] = 0x25U << 10;
-    i2c1[0x00 / 4] = 0x89U;
-    i2c1[0x20 / 4] = 0xf81U;
-    i2c1[0x34 / 4] = 0x0cU;
-    i2c1[0x34 / 4] = 0x49U;
-    i2c1[0x44 / 4] = 2U | 0x20000U | 0x80000000U;
-    for (volatile unsigned i = 0; i < 200000 && (i2c1[0x50 / 4] & (1U << 17)); ++i)
-        ;
+    i2c1_init();
+    (void)i2c1_write1(0x25U, 0x0cU, 0x49U);
+    /*
+     * Offline charging mode: S-Boot boots BOOT with androidboot.mode=charger when plugged into
+     * a charger while powered off, and herolte_power_down(0) sets INFORM3=0x12345673 if a charger
+     * keeps PMIC rails up past PS_HOLD low. Stay in bare-metal low-power charging instead of
+     * booting iOS back up.
+     */
+    {
+        volatile uint32_t *pmu = (volatile uint32_t *)APM_PMU_PA;
+        uint32_t inform3 = pmu[0x80c / 4];
+        char fdt_args[2048];
+        int charger_boot = (inform3 == 0x12345673U);
+        if (inform3 == 0x12345673U) {
+            pmu[0x80c / 4] = 0;
+            __asm__ volatile("dsb sy" : : : "memory");
+        }
+        if (!charger_boot && fdt && !(fdt & 7) &&
+            fdt_chosen_str(fdt, "bootargs", fdt_args, sizeof(fdt_args))) {
+            if (has_substr(fdt_args, "androidboot.mode=charger") ||
+                has_substr(fdt_args, "charging_mode=0x3031"))
+                charger_boot = 1;
+        }
+        if (charger_boot) {
+            if (!hero_charger_mode())
+                return 0;
+        }
+    }
 #if defined(HAVE_APM_FW)
     volatile uint32_t *sram = (volatile uint32_t *)APM_SRAM_PA;
     if (sram[0] != 0x00004000U) {

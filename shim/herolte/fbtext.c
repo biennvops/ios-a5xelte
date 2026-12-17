@@ -20,7 +20,8 @@
 /* The same compact 5x7 font as the a5xelte display console. */
 struct glyph { char ch; uint8_t rows[7]; };
 static const struct glyph font[] = {
-    {' ',{0,0,0,0,0,0,0}}, {'-',{0,0,0,31,0,0,0}},
+    {' ',{0,0,0,0,0,0,0}}, {'-',{0,0,0,31,0,0,0}}, {'+',{0,4,4,31,4,4,0}},
+    {'%',{25,25,2,4,8,19,19}},
     {':',{0,4,4,0,4,4,0}}, {'?',{14,17,1,2,4,0,4}},
     {'.',{0,0,0,0,0,12,12}}, {'=',{0,0,31,0,31,0,0}},
     {'0',{14,17,19,21,25,17,14}}, {'1',{4,12,4,4,4,4,14}},
@@ -51,6 +52,16 @@ uint32_t hero_fb_enable(void)
     *trig = HW_TRIG_EN;
     __asm__ volatile("dsb sy" : : : "memory");
     return before;
+}
+
+void hero_fb_clear(void)
+{
+    volatile uint64_t *fb = (volatile uint64_t *)HERO_FB_BASE;
+    uint64_t black = 0xff000000ff000000ULL;
+    uint64_t count = ((uint64_t)HERO_FB_WIDTH * HERO_FB_HEIGHT) / 2U;
+    for (uint64_t i = 0; i < count; ++i)
+        fb[i] = black;
+    __asm__ volatile("dsb sy" : : : "memory");
 }
 
 static const uint8_t *glyph_for(char ch)

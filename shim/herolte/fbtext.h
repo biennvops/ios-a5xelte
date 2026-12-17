@@ -9,5 +9,6 @@
 
 /* Let CPU writes reach the panel (DECON_F HW trigger), returns old value. */
 uint32_t hero_fb_enable(void);
+void hero_fb_clear(void);
 void hero_fb_text(unsigned row, const char *s);
 void hero_fb_hex(unsigned row, const char *label, uint64_t value);

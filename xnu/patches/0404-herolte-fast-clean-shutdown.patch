@@ -1,0 +1,147 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 0102597..705b36e 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -4945,6 +4945,7 @@ hg_cpu_up(void)
+  * are read, nothing written, once a minute after the first two, for their calibration.
+  */
+ static vm_offset_t hp_pmu;              /* mapped early in herolte_gpu_start(): nothing is mapped at halt time */
++static volatile int hg_shutting_down;   /* (0404) set on reboot_kernel(): stops screen-off sleep transitions */
+ volatile uint64_t herolte_screen_off_at;
+ static volatile uint64_t hg_touch_boost_until;
+ static volatile uint64_t hg_wake_boost_until;
+@@ -5018,8 +5019,18 @@ hc_go(int want, int *have)
+ 	return true;
+ }
+ 
++void herolte_shutdown_begin(void);
+ void herolte_power_down(int restart);
+ 
++void
++herolte_shutdown_begin(void)
++{
++	if (__atomic_exchange_n(&hg_shutting_down, 1, __ATOMIC_ACQ_REL) == 0) {
++		__atomic_add_fetch(&herolte_c2_inhibit, 1u, __ATOMIC_ACQ_REL);
++		thread_wakeup((event_t)&hg_power_ev);
++	}
++}
++
+ static void
+ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -5110,6 +5121,10 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 		if (off != 0 && now > off) {
+ 			absolutetime_to_nanoseconds(now - off, &ns);
+ 		}
++		if (__atomic_load_n(&hg_shutting_down, __ATOMIC_ACQUIRE)) {
++			poll_ms = 1000u;
++			continue;
++		}
+ 		bool screen_off = off != 0 && ns > 3ull * NSEC_PER_SEC;
+ 		int c[4] = { -1000, -1000, -1000, -1000 };
+ 		top = -1000;
+@@ -7324,6 +7339,7 @@ herolte_power_down(int restart)
+ 	extern void herolte_log_flush_panic(void);
+ 	vm_offset_t pmu = hp_pmu;
+ 
++	herolte_shutdown_begin();
+ 	printf("HEROLTE POWER: %s\n", restart ? "restart (SWRESET)" : "power off (PS_HOLD low)");
+ 	herolte_log_flush_panic();
+ 	if (pmu) {
+@@ -7333,6 +7349,10 @@ herolte_power_down(int restart)
+ 			__asm__ volatile ("dsb sy" ::: "memory");
+ 			hg_wr(pmu, 0x400, 1);                   /* SWRESET */
+ 		} else {
++			/* Match Samsung sec_power_off(): clear INFORM2/3 before dropping PS_HOLD. */
++			hg_wr(pmu, 0x808, 0);
++			hg_wr(pmu, 0x80c, 0);
++			__asm__ volatile ("dsb sy" ::: "memory");
+ 			hg_wr(pmu, 0x330c, hg_rd(pmu, 0x330c) & ~(1u << 8));
+ 		}
+ 		__asm__ volatile ("dsb sy" ::: "memory");
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+index 20d9d47..df92d8a 100644
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -208,6 +208,14 @@ reboot_kernel(int howto, char *message)
+ 
+ 	lck_mtx_unlock(&vm_swap_data_lock);
+ 
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	uint64_t sd_t0 = mach_absolute_time();
++	{
++		extern void herolte_shutdown_begin(void);
++		herolte_shutdown_begin();
++	}
++	printf("HEROLTE SD: reboot_kernel(howto=%#x) start\n", howto);
++#endif
+ 	/*
+ 	 * Notify the power management root domain that the system will shut down.
+ 	 */
+@@ -338,6 +346,10 @@ force_reboot:
+ 		hostboot_option = HOST_REBOOT_UPSDELAY;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	printf("HEROLTE SD: host_reboot(opt=%#x) +%llu ms\n",
++	    hostboot_option, (mach_absolute_time() - sd_t0) / 26000ull);
++#endif
+ 	host_reboot(host_priv_self(), hostboot_option);
+ 	/*
+ 	 * should not be reached
+@@ -623,7 +635,11 @@ sigterm_loop:
+ 			 * to digest it
+ 			 * as soon as these procs have exited, we'll continue on to the next step
+ 			 */
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++			ts.tv_sec = 1;
++#else
+ 			ts.tv_sec = 3;
++#endif
+ 			ts.tv_nsec = 0;
+ 			error = msleep(&proc_shutdown_exitcount, &proc_list_mlock, PWAIT, "shutdownwait", &ts);
+ 			if (error != 0) {
+@@ -682,7 +698,11 @@ sigterm_loop:
+ 			 * History:	The delay interval was changed from 100 to 200
+ 			 *		for NFS requests in particular.
+ 			 */
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++			ts.tv_sec = 2;
++#else
+ 			ts.tv_sec = 10;
++#endif
+ 			ts.tv_nsec = 0;
+ 			error = msleep(&proc_shutdown_exitcount, &proc_list_mlock, PWAIT, "shutdownwait", &ts);
+ 			if (error != 0) {
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index b975a24..f4935c9 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -4113,7 +4113,11 @@ retry:
+ 	if (ui.u_busy > 0) {            // Busy mounts - wait & retry
+ 		tsleep(&nummounts, PVFS, "busy mount", sec * hz);
+ 		sec *= 2;
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++		if (sec <= 4) {
++#else
+ 		if (sec <= 32) {
++#endif
+ 			goto retry;
+ 		}
+ 		printf("Unmounting timed out\n");
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 4a06407..6fb06c0 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -978,7 +978,11 @@ IOSystemShutdownNotification(int howto, int stage)
+ #if defined(XNU_TARGET_OS_OSX)
+ 		uint64_t nano, millis;
+ 		startTime = mach_absolute_time();
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++		IOService::getPlatform()->waitQuiet(2 * NSEC_PER_SEC);
++#else
+ 		IOService::getPlatform()->waitQuiet(30 * NSEC_PER_SEC);
++#endif
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - startTime, &nano);
+ 		millis = nano / NSEC_PER_MSEC;
+ 		if (gHaltTimeMaxLog && (millis >= gHaltTimeMaxLog)) {
