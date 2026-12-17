@@ -1,0 +1,1725 @@
+diff --git a/iokit/Kernel/arm/SweetWLAN.cpp b/iokit/Kernel/arm/SweetWLAN.cpp
+index 126bede..1e1f709 100644
+--- a/iokit/Kernel/arm/SweetWLAN.cpp
++++ b/iokit/Kernel/arm/SweetWLAN.cpp
+@@ -35,6 +35,8 @@
+ #include <libkern/c++/OSNumber.h>
+ 
+ extern "C" void HakiosWLANStart(const char * interface, const uint8_t * address);
++extern "C" void HakiosAWDLStart(const char * interface, const uint8_t * address);
++static IOService * gHakiosWLANController;
+ 
+ class IO80211Controller : public IOService
+ {
+@@ -132,6 +134,8 @@ HakiosWLANStart(const char * interface, const uint8_t * address)
+ 	wlan->setProperty("IOBuiltin", true);
+ 	wlan->setProperty("IOPrimaryInterface", true);
+ 	wlan->setProperty("IO80211InterfaceRole", "Infrastructure");
++	gHakiosWLANController = controller;
++	gHakiosWLANController->retain();
+ 	if (publish(wlan, controller, "HakiosWLAN") == NULL) {
+ 		IOLog("HakiosWLAN: the service did not start\n");
+ 	} else {
+@@ -139,4 +143,42 @@ HakiosWLANStart(const char * interface, const uint8_t * address)
+ 	}
+ 	controller->release();
+ }
++
++void
++HakiosAWDLStart(const char * interface, const uint8_t * address)
++{
++	IOService * parent = gHakiosWLANController != NULL ? gHakiosWLANController : IOService::getPlatform();
++	HakiosWLAN * awdl = OSTypeAlloc(HakiosWLAN);
++	OSData * mac;
++	OSNumber * number;
++
++	if (parent == NULL || awdl == NULL || !awdl->init()) {
++		OSSafeReleaseNULL(awdl);
++		return;
++	}
++	if ((mac = OSData::withBytes(address, 6)) != NULL) {
++		awdl->setProperty("IOMACAddress", mac);
++		mac->release();
++	}
++	awdl->setProperty("IOInterfaceName", interface);
++	awdl->setProperty("BSD Name", interface);
++	awdl->setProperty("IOInterfaceNamePrefix", "awdl");
++	if ((number = OSNumber::withNumber(6ULL, 32)) != NULL) {
++		awdl->setProperty("IOInterfaceType", number);
++		number->release();
++	}
++	if ((number = OSNumber::withNumber(0ULL, 32)) != NULL) {
++		awdl->setProperty("IOInterfaceUnit", number);
++		number->release();
++	}
++	awdl->setProperty("IOBuiltin", true);
++	awdl->setProperty("IO80211InterfaceRole", "AirLink");
++	awdl->setProperty("IO80211VirtualInterfaceRole", "AirLink");
++	if (publish(awdl, parent, "HakiosAWDL") == NULL) {
++		IOLog("HakiosAWDL: the service did not start\n");
++	} else {
++		IOLog("HakiosAWDL: registered %s (IO80211InterfaceRole=AirLink)\n", interface);
++		awdl->release();
++	}
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET || ARM64_BOARD_CONFIG_HEROLTE */
+diff --git a/bsd/dev/hakios.net.h b/bsd/dev/hakios.net.h
+index 0ffc461..06c19ac 100644
+--- a/bsd/dev/hakios.net.h
++++ b/bsd/dev/hakios.net.h
+@@ -65,6 +65,13 @@ void hakios_net_init(void);            /* the links there are: each looks for it
+ /* an Apple80211 request (SIOCGA80211, SIOCSA80211) for the interface of a radio: hakios.apple80211.c */
+ errno_t hakios_apple80211_ioctl(u_long command, void *data);
+ void hakios_virtio_net_init(void);     /* boot-arg virtio_net=1: QEMU's virtio network device */
++bool hakios_awdl_attach(const uint8_t mac[6]);
++void hakios_awdl_set_mac(const uint8_t mac[6]);
++void hakios_awdl_input(const uint8_t *frame, size_t length);
++void hakios_awdl_link_state(bool up);
++void hakios_awdl_peer_add(const uint8_t mac[6]);
++bool herolte_awdl_tx_eth(const uint8_t *frame, size_t length);
++void herolte_awdl_configure(const uint8_t mac[6], bool enable);
+ #endif /* KERNEL */
+ 
+ #endif /* _SYS_HAKIOS_NET_H_ */
+diff --git a/bsd/dev/sweet_net.c b/bsd/dev/sweet_net.c
+index 4253110..93f289c 100644
+--- a/bsd/dev/sweet_net.c
++++ b/bsd/dev/sweet_net.c
+@@ -40,7 +40,14 @@
+ #include <sys/sockio.h>
+ #include <sys/systm.h>
+ 
++#include <net/if_private.h>
++#include <netinet/in.h>
++#include <netinet/icmp6.h>
++#include <netinet6/in6_var.h>
++#include <netinet6/in6_ifattach.h>
++#include <netinet6/nd6.h>
+ extern void HakiosWLANStart(const char *interface, const uint8_t *address);  /* iokit/Kernel/hakios.wlan.cpp */
++extern void HakiosAWDLStart(const char *interface, const uint8_t *address);
+ 
+ static LCK_GRP_DECLARE(net_lck_grp, "hakios-net");
+ 
+@@ -248,11 +255,12 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
+ 		/* what configd asks to learn whether the cable is in */
+ 		list = command == SIOCGIFMEDIA64 ? ((struct ifmediareq64 *)media_request)->ifmu_ulist :
+ 		    CAST_USER_ADDR_T(((struct ifmediareq32 *)media_request)->ifmu_ulist);
+-		media_request->ifm_active = media_request->ifm_current = media[0];
++		int mval = n->link->wireless ? (IFM_IEEE80211 | IFM_AUTO) : media[0];
++		media_request->ifm_active = media_request->ifm_current = mval;
+ 		media_request->ifm_mask = 0;
+ 		media_request->ifm_status = IFM_AVALID | (n->up ? IFM_ACTIVE : 0);
+ 		if (list != USER_ADDR_NULL && media_request->ifm_count > 0) {
+-			error = copyout(media, list, sizeof(media));
++			error = copyout(&mval, list, sizeof(mval));
+ 		}
+ 		media_request->ifm_count = 1;
+ 		break;
+@@ -425,6 +433,193 @@ hakios_net_attach(const struct hakios_net_link *link)
+ 	return true;
+ }
+ 
++/* ---- awdl0: Apple Wireless Direct Link virtual interface (0407) ---- */
++static struct {
++	ifnet_t ifp;
++	bool up;
++	uint8_t mac[6];
++	lck_mtx_t tx_lock;
++	uint64_t tx_pkts, rx_pkts;
++} awdl_if;
++
++static errno_t
++awdl_output(ifnet_t ifp, mbuf_t packet)
++{
++	size_t length = mbuf_pkthdr_len(packet);
++	if (length < ETHER_HDR_LEN || length > HAKIOS_NET_FRAME_MAX) {
++		mbuf_freem(packet);
++		return 0;
++	}
++	bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
++	uint8_t frame[HAKIOS_NET_FRAME_MAX];
++	if (mbuf_copydata(packet, 0, length, frame) == 0) {
++		lck_mtx_lock(&awdl_if.tx_lock);
++		bool sent = herolte_awdl_tx_eth(frame, length);
++		lck_mtx_unlock(&awdl_if.tx_lock);
++		if (sent) {
++			awdl_if.tx_pkts++;
++		}
++	}
++	mbuf_freem(packet);
++	return 0;
++}
++
++static errno_t
++awdl_ioctl(ifnet_t ifp, u_long command, void *data)
++{
++	struct ifmediareq *media_request = data;
++	static const int media[] = { IFM_IEEE80211 | IFM_AUTO };
++	int error = 0;
++	switch (command) {
++	case SIOCSIFADDR:
++		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
++		break;
++	case SIOCSIFFLAGS:
++		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
++		break;
++	case SIOCGIFMEDIA32:
++	case SIOCGIFMEDIA64: {
++		user_addr_t list = command == SIOCGIFMEDIA64 ?
++		    ((struct ifmediareq64 *)media_request)->ifmu_ulist :
++		    CAST_USER_ADDR_T(((struct ifmediareq32 *)media_request)->ifmu_ulist);
++		media_request->ifm_active = media_request->ifm_current = media[0];
++		media_request->ifm_mask = 0;
++		media_request->ifm_status = IFM_AVALID | (awdl_if.up ? IFM_ACTIVE : 0);
++		if (list != USER_ADDR_NULL && media_request->ifm_count > 0) {
++			error = copyout(media, list, sizeof(media));
++		}
++		media_request->ifm_count = 1;
++		break;
++	}
++	case SIOCADDMULTI:
++	case SIOCDELMULTI:
++		break;
++	default:
++		error = hakios_apple80211_ioctl(command, data);
++		break;
++	}
++	return error;
++}
++
++void
++hakios_awdl_set_mac(const uint8_t mac[6])
++{
++	memcpy(awdl_if.mac, mac, 6);
++	if (awdl_if.ifp != NULL) {
++		ifnet_set_lladdr(awdl_if.ifp, mac, ETHER_ADDR_LEN);
++	}
++	herolte_awdl_configure(mac, true);
++}
++
++void
++hakios_awdl_input(const uint8_t *frame, size_t length)
++{
++	if (awdl_if.ifp == NULL || length < ETHER_HDR_LEN || length > HAKIOS_NET_FRAME_MAX) {
++		return;
++	}
++	mbuf_t m = NULL;
++	if (mbuf_getpacket(MBUF_DONTWAIT, &m) != 0 || mbuf_copyback(m, 0, length, frame, MBUF_DONTWAIT) != 0) {
++		if (m != NULL) {
++			mbuf_freem(m);
++		}
++		return;
++	}
++	mbuf_pkthdr_setrcvif(m, awdl_if.ifp);
++	mbuf_pkthdr_setheader(m, mbuf_data(m));
++	mbuf_setlen(m, mbuf_len(m) - ETHER_HDR_LEN);
++	mbuf_pkthdr_setlen(m, length - ETHER_HDR_LEN);
++	mbuf_setdata(m, (uint8_t *)mbuf_data(m) + ETHER_HDR_LEN, mbuf_len(m));
++	bpf_tap_in(awdl_if.ifp, DLT_EN10MB, m, mbuf_pkthdr_header(m), ETHER_HDR_LEN);
++	awdl_if.rx_pkts++;
++	ifnet_input(awdl_if.ifp, m, NULL);
++}
++
++void
++hakios_awdl_peer_add(const uint8_t mac[6])
++{
++	if (awdl_if.ifp == NULL || mac == NULL) {
++		return;
++	}
++	struct in6_addr addr;
++	memset(&addr, 0, sizeof(addr));
++	addr.s6_addr[0] = 0xfe;
++	addr.s6_addr[1] = 0x80;
++	addr.s6_addr16[1] = htons(ifnet_index(awdl_if.ifp));
++	addr.s6_addr[8]  = (uint8_t)(mac[0] ^ 0x02u);
++	addr.s6_addr[9]  = mac[1];
++	addr.s6_addr[10] = mac[2];
++	addr.s6_addr[11] = 0xff;
++	addr.s6_addr[12] = 0xfe;
++	addr.s6_addr[13] = mac[3];
++	addr.s6_addr[14] = mac[4];
++	addr.s6_addr[15] = mac[5];
++	nd6_cache_lladdr(awdl_if.ifp, &addr, __DECONST(char *, mac), ETHER_ADDR_LEN,
++	    ND_NEIGHBOR_ADVERT, 0, NULL);
++}
++
++void
++hakios_awdl_link_state(bool up)
++{
++	if (awdl_if.ifp == NULL || up == awdl_if.up) {
++		return;
++	}
++	awdl_if.up = up;
++	net_link_event(awdl_if.ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
++}
++
++bool
++hakios_awdl_attach(const uint8_t mac[6])
++{
++	if (awdl_if.ifp != NULL) {
++		if (mac != NULL) {
++			hakios_awdl_set_mac(mac);
++		}
++		return true;
++	}
++	static const char uid[] = "hakios-awdl0";
++	struct ifnet_init_eparams init = {
++		.ver = IFNET_INIT_CURRENT_VERSION, .len = sizeof(init),
++		.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO,
++		.uniqueid = uid, .uniqueid_len = sizeof(uid) - 1,
++		.name = "awdl", .unit = 0, .softc = &awdl_if,
++		.family = IFNET_FAMILY_ETHERNET, .subfamily = IFNET_SUBFAMILY_WIFI, .type = IFT_ETHER,
++		.output = awdl_output, .demux = ether_demux,
++		.add_proto = ether_add_proto, .del_proto = ether_del_proto,
++		.check_multi = ether_check_multi, .framer_extended = ether_frameout_extended,
++		.ioctl = awdl_ioctl, .broadcast_addr = etherbroadcastaddr, .broadcast_len = ETHER_ADDR_LEN,
++	};
++	ifnet_t ifp = NULL;
++	memcpy(awdl_if.mac, mac, 6);
++	awdl_if.up = true;
++	lck_mtx_init(&awdl_if.tx_lock, &net_lck_grp, LCK_ATTR_NULL);
++	if (ifnet_allocate_extended(&init, &ifp) != 0) {
++		return false;
++	}
++	ifnet_set_capabilities_enabled(ifp, 0, -1);
++	ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
++	ifnet_set_baudrate(ifp, 100 * 1000 * 1000);
++	ifnet_set_mtu(ifp, ETHERMTU);
++	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX | IFF_UP | IFF_RUNNING, 0xffff);
++	ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
++	ifnet_set_offload(ifp, 0);
++	(void)ifnet_set_eflags(ifp, IFEF_AWDL_MASK, IFEF_AWDL_MASK);
++	if (ifnet_attach(ifp, NULL) != 0) {
++		ifnet_release(ifp);
++		return false;
++	}
++	ifnet_set_lladdr(ifp, mac, ETHER_ADDR_LEN);
++	bpfattach(ifp, DLT_EN10MB, ETHER_HDR_LEN);
++	awdl_if.ifp = ifp;
++	int e6 = in6_domifattach(ifp);
++	int ell = in6_ifattach_aliasreq(ifp, NULL, NULL);
++	net_link_event(ifp, KEV_DL_LINK_ON);
++	printf("net: awdl0 attached (IFEF_AWDL, in6=%d/%d), mac %02x:%02x:%02x:%02x:%02x:%02x\n",
++	    e6, ell, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
++	HakiosAWDLStart("awdl0", mac);
++	herolte_awdl_configure(mac, true);
++	return true;
++}
++
+ void
+ hakios_net_init(void)
+ {
+diff --git a/bsd/dev/sweet_apple80211.c b/bsd/dev/sweet_apple80211.c
+index cdc8033..68c8b60 100644
+--- a/bsd/dev/sweet_apple80211.c
++++ b/bsd/dev/sweet_apple80211.c
+@@ -312,6 +312,66 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
+ 
+ /* ---- get ---------------------------------------------------------------------------------------------- */
+ 
++static struct {
++	uint32_t sync_enabled;
++	uint32_t oper_mode;
++} awdl_ioctl_state = { .sync_enabled = 1, .oper_mode = 1 };
++
++static int
++awdl_get(struct apple80211req *request)
++{
++	switch (request->req_type) {
++	case 117: {                             /* APPLE80211_IOC_AWDL_SYNC_ENABLED (12 B) */
++		uint32_t out[3] = { 1, awdl_ioctl_state.sync_enabled, 0 };
++		return give(request, out, sizeof(out));
++	}
++	case 120: {                             /* APPLE80211_IOC_AWDL_OPER_MODE (20 B) */
++		uint32_t out[5] = { 1, awdl_ioctl_state.oper_mode, 0, 0, 0 };
++		return give(request, out, sizeof(out));
++	}
++	case 129:
++	case 148:
++	case 217:
++	case 223:
++	case 244: {
++		if (request->req_len > 0 && request->req_len <= 4096 && request->req_data) {
++			uint8_t *z = kalloc_data(request->req_len, Z_WAITOK | Z_ZERO);
++			if (!z) {
++				return ENOMEM;
++			}
++			if (request->req_len >= 4) {
++				uint32_t v = 1;
++				memcpy(z, &v, 4);
++			}
++			int err = copyout(z, request->req_data, request->req_len);
++			kfree_data(z, request->req_len);
++			return err;
++		}
++		request->req_val = 0;
++		return 0;
++	}
++	default:
++		return EOPNOTSUPP;
++	}
++}
++
++static int
++awdl_set(struct apple80211req *request, char *said, size_t said_size)
++{
++	uint8_t raw[64] = { 0 };
++	uint32_t n = request->req_len < sizeof(raw) ? request->req_len : (uint32_t)sizeof(raw);
++	if (n > 0 && request->req_data) {
++		(void)copyin(request->req_data, raw, n);
++	}
++	if (request->req_type == 117 && n >= 8) {
++		memcpy(&awdl_ioctl_state.sync_enabled, raw + 4, 4);
++	} else if (request->req_type == 120 && n >= 8) {
++		memcpy(&awdl_ioctl_state.oper_mode, raw + 4, 4);
++	}
++	snprintf(said, said_size, " (awdl set %d len=%u)", request->req_type, request->req_len);
++	return 0;
++}
++
+ static int
+ get(struct apple80211req *request)
+ {
+@@ -339,13 +399,18 @@ get(struct apple80211req *request)
+ 		 * for a WPA2 network ("Unable to join").
+ 		 */
+ 		uint8_t bits[13] = { 0 };
+-		static const uint8_t has[] = { 1, 2, 3, 6, 9, 10, 12, 14, 17, 19 };
++		/* Base STA + IBSS(5) + P2P(25,26,27) + AWDL(32) */
++		static const uint8_t has[] = { 1, 2, 3, 5, 6, 9, 10, 12, 14, 17, 19, 25, 26, 27, 32 };
+ 
+ 		for (unsigned i = 0; i < sizeof(has); i++) {
+ 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
+ 		}
+ 		return give(request, bits, sizeof(bits));
+ 	}
++	case 51: {                              /* COUNTRY_CODE */
++		static const char cc[3] = { 'U', 'S', 0 };
++		return give(request, cc, sizeof(cc));
++	}
+ 	case 19: {                              /* the radio's power: one radio, as last asked for (on until then). Also */
+ 		struct {                        /* before the driver is up (0135): iOS asks this once, early */
+ 			uint32_t version, radios, state[4];
+@@ -684,9 +749,44 @@ set(const struct apple80211req *request, char *said, size_t said_size)
+ 	}
+ 	case 10:
+ 		return set_scan(request, said, said_size);
+-	case 5:                                 /* (0132) power save: the driver has none */
+-	case 365:                               /* (0132) the display on or off: nothing to do */
+-	case 382:                               /* (0132) abort a scan: ours end by themselves (a scan is over) */
++	case 94: {                              /* APPLE80211_IOC_VIRTUAL_IF_CREATE */
++		struct {
++			uint32_t version;
++			uint8_t mac[6];
++			uint8_t pad[2];
++			uint32_t role;
++			char ifname[16];
++		} v = { 0 };
++		if (request->req_len >= 16 && request->req_data) {
++			uint32_t cplen = request->req_len < sizeof(v) ? request->req_len : (uint32_t)sizeof(v);
++			(void)copyin(request->req_data, &v, cplen);
++		}
++		snprintf(said, said_size, " (vif create ver=%u role=%u mac=%02x:%02x:%02x:%02x:%02x:%02x)",
++		    v.version, v.role, v.mac[0], v.mac[1], v.mac[2], v.mac[3], v.mac[4], v.mac[5]);
++		if (v.role == 6) {
++			uint8_t mac[6];
++			memcpy(mac, v.mac, 6);
++			if ((mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0) {
++				mac[0] = 0x02; mac[1] = 0x17; mac[2] = 0xf2; mac[3] = 0x41; mac[4] = 0x57; mac[5] = 0x01;
++			}
++			hakios_awdl_attach(mac);
++			memset(v.ifname, 0, sizeof(v.ifname));
++			strlcpy(v.ifname, "awdl0", sizeof(v.ifname));
++			if (request->req_len >= sizeof(v) && request->req_data) {
++				(void)copyout(&v, request->req_data, sizeof(v));
++			}
++			return 0;
++		}
++		return EOPNOTSUPP;
++	}
++	case 95:                                /* VIRTUAL_IF_DELETE */
++		snprintf(said, said_size, " (vif delete accepted)");
++		return 0;
++	case 389:                               /* wifip2pd interface control */
++	case 5:
++	case 51:
++	case 365:
++	case 382:
+ 		snprintf(said, said_size, " (accepted, nothing to do)");
+ 		return 0;
+ 	default:
+@@ -835,7 +935,15 @@ hakios_apple80211_ioctl(u_long command, void *data)
+ 		return EOPNOTSUPP;
+ 	}
+ 	proc_selfname(who, sizeof(who));
+-	error = is_set ? set(request, what, sizeof(what)) : get(request);
++	bool is_awdl_if = strncmp(request->req_if_name, "awdl", 4) == 0;
++	if (is_awdl_if) {
++		error = is_set ? awdl_set(request, what, sizeof(what)) : awdl_get(request);
++		if (error == EOPNOTSUPP) {
++			error = is_set ? set(request, what, sizeof(what)) : get(request);
++		}
++	} else {
++		error = is_set ? set(request, what, sizeof(what)) : get(request);
++	}
+ 	note(request, is_set, error);
+ 	unsigned kind = request->req_type < 512 ? request->req_type : 511;
+ 	bool important = kind == 10 || kind == 19 || kind == 20 || kind == 21 || kind == 22;
+@@ -848,7 +956,7 @@ hakios_apple80211_ioctl(u_long command, void *data)
+ 			said[kind][is_set]++;
+ 		}
+ 		said_error[kind][is_set] = error;
+-		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
++		printf("apple80211[%s]: %s %s %d (%s), value %d, %u bytes%s: %s", request->req_if_name, who, is_set ? "sets" : "gets", request->req_type,
+ 		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==
+ 		    EOPNOTSUPP ? "REFUSED\n" : "");
+ 		if (error != 0 && error != EOPNOTSUPP) {
+diff --git a/bsd/dev/herolte_wifi.c b/bsd/dev/herolte_wifi.c
+index b5747a2..aad61df 100644
+--- a/bsd/dev/herolte_wifi.c
++++ b/bsd/dev/herolte_wifi.c
+@@ -8,6 +8,7 @@
+  */
+ #include <stdarg.h>
+ #include <sys/param.h>
++#include <sys/sysctl.h>
+ #include <sys/systm.h>
+ #include <sys/errno.h>
+ #include <sys/fcntl.h>
+@@ -523,6 +524,7 @@ hw_fill_post(volatile uint8_t *item, void *arg)
+ struct hw_req {
+ 	uint32_t cmd;
+ 	uint16_t in_len, out_len;
++	uint8_t ifidx;
+ };
+ 
+ /* struct msgbuf_ioctl_req_hdr */
+@@ -531,6 +533,7 @@ hw_fill_ioctl(volatile uint8_t *item, void *arg)
+ {
+ 	struct hw_req *r = arg;
+ 	item[0] = MSG_IOCTLPTR_REQ;
++	item[1] = r->ifidx;
+ 	hw_put32(item + 4, 0xfffe);
+ 	hw_put32(item + 8, r->cmd);
+ 	hw_put16(item + 12, ++hw_trans);
+@@ -682,6 +685,10 @@ hw_tx(const uint8_t *frame, uint32_t len)
+ 	return true;
+ }
+ 
++static bool awdl_is_monitor_on(void);
++static void hw_leave_locked(void);
++static void awdl_rx_80211(const volatile uint8_t *f, uint32_t len, uint8_t ifidx, uint16_t rx_flags);
++
+ static void
+ hw_frame(const volatile uint8_t *f, uint32_t len)
+ {
+@@ -769,8 +776,40 @@ hw_drain(void)
+ 		uint32_t id = hw_get32(m + 4);
+ 		if (m[0] == MSG_RX_CMPLT && id >= HW_RX_ID && id < HW_RX_ID + HW_RX_COUNT) {
+ 			uint32_t off = hw_get16(m + 16) ? hw_get16(m + 16) : hw_rx_off, len = hw_get16(m + 14);
+-			if (!(hw_get16(m + 18) & 2) && off + len <= HW_FRAME) {        /* not 802.11 */
+-				hw_frame((const volatile uint8_t *)(hw_dma + HW_RX_BUFS + (id - HW_RX_ID) * HW_FRAME + off), len);
++			uint16_t rx_flags = hw_get16(m + 18);
++			uint8_t rx_ifidx = m[1];
++			if (off + len <= HW_FRAME) {
++				const volatile uint8_t *pkt = (const volatile uint8_t *)(hw_dma + HW_RX_BUFS + (id - HW_RX_ID) * HW_FRAME + off);
++				bool is_80211 = (rx_ifidx == 1) || ((rx_flags & 2) != 0);
++				if ((rx_flags & 2) != 0) {
++					static unsigned f2_log;
++					if (f2_log++ < 4) printf("HEROLTE AWDL RX_FLAG2 #%u if=%u fl=%#x len=%u b0..3=%02x %02x %02x %02x\n", f2_log, rx_ifidx, rx_flags, len, pkt[0], pkt[1], pkt[2], pkt[3]);
++				}
++				if (!is_80211 && awdl_is_monitor_on() && len >= 14) {
++					/*
++					 * BCM4359 delivers wl1 monitor 802.11 frames with ifidx=0 and flags&2==0.
++					 * Separate genuine en0 802.3 frames (known EtherType + our DA/bcast/mcast)
++					 * from raw 802.11 monitor frames so wl1 frames go to AWDL instead of en0.
++					 */
++					uint16_t et = hw_get16be(pkt + 12);
++					bool eth_type = (et == 0x0800u || et == 0x0806u || et == 0x86ddu || et == 0x888eu);
++					bool da_us = (pkt[0] == hw_mac[0] && pkt[1] == hw_mac[1] && pkt[2] == hw_mac[2] &&
++					    pkt[3] == hw_mac[3] && pkt[4] == hw_mac[4] && pkt[5] == hw_mac[5]);
++					bool da_bc = (pkt[0] == 0xff && pkt[1] == 0xff && pkt[2] == 0xff &&
++					    pkt[3] == 0xff && pkt[4] == 0xff && pkt[5] == 0xff);
++					bool da_mc = (pkt[0] == 0x01 && pkt[1] == 0x00 && pkt[2] == 0x5e) ||
++					    (pkt[0] == 0x33 && pkt[1] == 0x33);
++					bool awdl_b = (len >= 22 && pkt[16] == 0x00 && pkt[17] == 0x25 && pkt[18] == 0x00 &&
++					    pkt[19] == 0xff && pkt[20] == 0x94 && pkt[21] == 0x73);
++					if (awdl_b || !(eth_type && (da_us || da_bc || da_mc))) {
++						is_80211 = true;
++					}
++				}
++				if (is_80211) {
++					awdl_rx_80211(pkt, len, rx_ifidx, rx_flags);
++				} else {
++					hw_frame(pkt, len);
++				}
+ 			}
+ 			hw_rx_post(id - HW_RX_ID);
+ 		}
+@@ -786,7 +825,7 @@ hw_drain(void)
+  * The firmware's own error, or -1 if it did not answer in two seconds.
+  */
+ static int
+-hw_ioctl(uint32_t cmd, const char *name, const void *in, uint32_t in_len, void *out, uint32_t out_len)
++hw_ioctl_if(uint8_t ifidx, uint32_t cmd, const char *name, const void *in, uint32_t in_len, void *out, uint32_t out_len)
+ {
+ 	volatile uint8_t *buf = (volatile uint8_t *)(hw_dma + HW_IOCTL_REQ);
+ 	uint32_t len = 0;
+@@ -799,11 +838,11 @@ hw_ioctl(uint32_t cmd, const char *name, const void *in, uint32_t in_len, void *
+ 	for (uint32_t i = 0; i < in_len; i++) {
+ 		buf[len++] = ((const uint8_t *)in)[i];
+ 	}
+-	uint32_t total = len > out_len ? len : out_len;
+-	for (uint32_t i = len; i < total; i++) {
++	uint32_t tot = len > out_len ? len : out_len;
++	for (uint32_t i = len; i < tot; i++) {
+ 		buf[i] = 0;
+ 	}
+-	struct hw_req r = { .cmd = cmd, .in_len = (uint16_t)(total > 1518 ? 1518 : total), .out_len = (uint16_t)total };
++	struct hw_req r = { .cmd = cmd, .in_len = (uint16_t)(tot > 1518 ? 1518 : tot), .out_len = (uint16_t)tot, .ifidx = ifidx };
+ 	hw_resp_seen = false;
+ 	if (!hw_submit(hw_fill_ioctl, &r)) {
+ 		return -1;
+@@ -826,12 +865,1016 @@ hw_ioctl(uint32_t cmd, const char *name, const void *in, uint32_t in_len, void *
+ 	return hw_resp_status;
+ }
+ 
++static int
++hw_ioctl(uint32_t cmd, const char *name, const void *in, uint32_t in_len, void *out, uint32_t out_len)
++{
++	return hw_ioctl_if(0, cmd, name, in, in_len, out, out_len);
++}
++
+ static int
+ hw_setint(const char *name, uint32_t v)
+ {
+ 	return hw_ioctl(WLC_SET_VAR, name, &v, 4, NULL, 0);
+ }
+ 
++/* ============================================================================
++ * (0407) Over-the-Air Apple Wireless Direct Link (AWDL 1.0) on BCM4359 RSDB
++ *
++ * Uses:
++ *  - BCM4359 FWID 01-29bb5607 Thumb-2 wlc_ioctl hook @ 0x18fd20 (via 0x16059c)
++ *    providing cmd 0x52415738 ('RAW8') -> ROM wlc_frame_get_mgmt + wlc_sendmgmt
++ *    to transmit arbitrary 802.11 Action (fc=0x00d0) and Data (fc=0x0008) frames
++ *    with BSSID 00:25:00:ff:94:73 and Apple LLC/SNAP aa:aa:03:00:17:f2:08:00.
++ *  - Secondary RSDB bsscfg ifidx=1 (p2p_ifadd) on AWDL social channel (6/44/149)
++ *    with WLC_SET_MONITOR(1) so wl1 runs AWDL concurrently with en0 (wl0).
++ *  - AWDL 1.0 PSF/MIF beacon TX, Master Election, AW Sync, and IPv6 Data bridge.
++ * ============================================================================ */
++
++static const uint8_t awdl_raw8_hook[] = {
++	0x2d, 0xe9, 0xf0, 0x43, 0x85, 0xb0, 0x15, 0x46, 0x0a, 0x46, 0x0c, 0x99, 0x04, 0x46, 0x45, 0xf2,
++	0x38, 0x70, 0xc5, 0xf2, 0x41, 0x20, 0x82, 0x42, 0x11, 0xd1, 0x6f, 0xf0, 0x0d, 0x07, 0x55, 0xb1,
++	0x18, 0x2b, 0x08, 0xdb, 0x6e, 0x88, 0x40, 0xf2, 0xd2, 0x50, 0x86, 0x42, 0x9c, 0xbf, 0x06, 0xf1,
++	0x18, 0x00, 0x98, 0x42, 0x0f, 0xd9, 0x38, 0x46, 0x05, 0xb0, 0xbd, 0xe8, 0xf0, 0x83, 0x42, 0xf6,
++	0xb5, 0x6c, 0x0c, 0x91, 0x11, 0x46, 0xc0, 0xf2, 0x18, 0x0c, 0x20, 0x46, 0x2a, 0x46, 0x05, 0xb0,
++	0xbd, 0xe8, 0xf0, 0x43, 0x60, 0x47, 0x49, 0xf6, 0x0d, 0x42, 0x20, 0x46, 0xc0, 0xf2, 0x06, 0x02,
++	0x90, 0x47, 0x90, 0xb3, 0xc0, 0x68, 0x04, 0xaa, 0x43, 0xf6, 0xe5, 0x17, 0x05, 0xf1, 0x0a, 0x03,
++	0xc0, 0xf2, 0x04, 0x07, 0xd0, 0xf8, 0x0c, 0x80, 0x00, 0x20, 0x04, 0x90, 0x28, 0x46, 0x30, 0xf8,
++	0x10, 0x1b, 0x02, 0x92, 0x2a, 0x1d, 0xcd, 0xe9, 0x00, 0x06, 0x20, 0x46, 0xb8, 0x47, 0x6f, 0xf0,
++	0x10, 0x07, 0x00, 0x28, 0xcf, 0xd0, 0x81, 0x46, 0x04, 0x98, 0x00, 0x28, 0xcb, 0xd0, 0x2e, 0xb1,
++	0x05, 0xf1, 0x18, 0x01, 0x41, 0xf6, 0x2d, 0x53, 0x32, 0x46, 0x98, 0x47, 0x47, 0xf2, 0x09, 0x36,
++	0x20, 0x46, 0xc0, 0xf2, 0x04, 0x06, 0x49, 0x46, 0x42, 0x46, 0x00, 0x23, 0x00, 0x27, 0xb0, 0x47,
++	0x00, 0x28, 0x08, 0xbf, 0x4f, 0xf0, 0xff, 0x37, 0xb5, 0xe7, 0x6f, 0xf0, 0x17, 0x07, 0xb2, 0xe7,
++};
++static const uint8_t awdl_bssid[6] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
++static const uint8_t awdl_bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++static const uint8_t awdl_llc[8]   = { 0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00 };
++
++#define AWDL_TXQ_SLOTS  32u
++#define AWDL_RXQ_SLOTS  32u
++#define AWDL_MAX_PEERS  16u
++#define AWDL_SELF_METRIC 60u            /* lower than real iPhone/Mac (440+) so Apple devices win Master */
++
++struct awdl_peer {
++	bool     valid;
++	bool     nd6_added;
++	uint8_t  mac[6];
++	uint8_t  master_mac[6];
++	uint32_t master_metric;
++	uint32_t self_metric;
++	uint32_t master_counter;
++	uint8_t  distance;
++	uint8_t  master_chan;
++	uint16_t aw_seq;
++	uint16_t tx_counter;
++	uint8_t  chanseq[16];
++	uint8_t  chanseq_flags[16];
++	uint64_t last_seen_us;
++};
++
++static int hw_service_ev;
++static LCK_MTX_DECLARE(awdl_q_lock, &hw_lock_group);
++static uint8_t  awdl_txq_buf[AWDL_TXQ_SLOTS][HAKIOS_NET_FRAME_MAX];
++static uint16_t awdl_txq_len[AWDL_TXQ_SLOTS];
++static uint64_t awdl_txq_ts[AWDL_TXQ_SLOTS];
++static uint32_t awdl_txq_in, awdl_txq_out;
++
++static uint8_t  awdl_rxq_buf[AWDL_RXQ_SLOTS][HAKIOS_NET_FRAME_MAX];
++static uint16_t awdl_rxq_len[AWDL_RXQ_SLOTS];
++static uint32_t awdl_rxq_in, awdl_rxq_out;
++
++static struct {
++	bool     hook_ok;
++	bool     configured;
++	bool     if1_up;
++	bool     active;
++	uint8_t  mac[6];
++	uint8_t  cur_ch;
++	uint8_t  master_chan;
++	uint8_t  chanseq[16];
++	uint8_t  chanseq_flags[16];
++	uint8_t  master_mac[6];
++	uint8_t  sync_mac[6];
++	uint32_t master_metric;
++	uint32_t master_counter;
++	uint32_t self_counter;
++	uint8_t  distance;
++	uint16_t aw_seq;
++	uint64_t aw_base_us;            /* local us timestamp corresponding to aw_seq */
++	uint16_t data_seq;
++	uint64_t last_psf_us;
++	uint64_t last_mif_us;
++	uint64_t last_master_us;
++	uint64_t last_peer_rx_us;       /* last time ANY Apple peer was heard on our AWDL channel */
++	uint64_t tx_psf, tx_mif, tx_data, tx_err;
++	uint64_t rx_80211, rx_af, rx_data, rx_other;
++	struct awdl_peer peers[AWDL_MAX_PEERS];
++} awdl;
++
++static volatile int awdl_want_enable = 0;
++static volatile int awdl_force_ch = 0;  /* 0 = auto (RSDB ch 6 when en0 is 5G, else ch 44), or 6/44/149 */
++static volatile int awdl_mon_mode = 2;  /* WLC_SET_MONITOR mode (2 = receive all foreign-BSSID Data frames too!) */
++static int awdl_cur_mon = 0;
++static volatile int awdl_direct_ch = 0; /* >0: dedicate wl0 directly to AWDL channel (6/44/149) for full-speed AirDrop/ping6 */
++static int awdl_cur_direct = 0;
++static bool awdl_direct_notify_lost;
++
++static inline uint64_t
++awdl_now_us(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000ull;
++}
++
++static inline uint16_t
++awdl_chspec(uint8_t ch)
++{
++	if (ch <= 14) return (uint16_t)(0x1000u | ch);          /* 2.4 GHz 20 MHz */
++	if (ch == 149) return 0xe09bu;                          /* 5 GHz 80 MHz (center 155, LLL primary 149) */
++	if (ch == 44) return 0xe12au;                           /* 5 GHz 80 MHz (center 42, LLU primary 44) */
++	return (uint16_t)(0xd000u | ch);
++}
++
++static uint8_t
++awdl_opclass_for_ch(uint8_t ch)
++{
++	return ch <= 14 ? 0x2bu : 0x1du;
++}
++
++static uint8_t
++awdl_opchan_for_ch(uint8_t ch)
++{
++	if (ch == 100) return 0x66u;    /* ch 102 (40/80 MHz opclass 0x1d) */
++	if (ch == 149) return 0x97u;    /* ch 151 (40/80 MHz opclass 0x1d) */
++	if (ch == 44)  return 0x2eu;    /* ch 46 */
++	return ch;
++}
++
++static uint8_t
++awdl_chflags_for_ch(uint8_t ch)
++{
++	return ch <= 14 ? 0x51u : 0x80u;
++}
++
++static void
++awdl_install_raw8_hook(void)
++{
++	uint32_t orig = hw_rd(hw_tcm, HW_RAMBASE + 0x59cu);
++	if (orig != 0x00182eb5u) {
++		printf("HEROLTE AWDL: RAW8 hook skipped (0x16059c=%#x)\n", orig);
++		return;
++	}
++	for (uint32_t i = 0; i < sizeof(awdl_raw8_hook); i += 4) {
++		uint32_t w = 0;
++		for (unsigned b = 0; b < 4 && i + b < sizeof(awdl_raw8_hook); b++) {
++			w |= (uint32_t)awdl_raw8_hook[i + b] << (8 * b);
++		}
++		hw_wr(hw_tcm, HW_RAMBASE + 0x2fd20u + i, w);
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	hw_wr(hw_tcm, HW_RAMBASE + 0x59cu, 0x0018fd21u);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	awdl.hook_ok = true;
++	printf("HEROLTE AWDL: BCM4359 RAW8 TX hook installed (%zu B @ 0x18fd20)\n", sizeof(awdl_raw8_hook));
++}
++
++static int
++awdl_raw8_tx_locked(uint8_t ifidx, uint16_t fc, const uint8_t da[6], const uint8_t sa[6],
++    const uint8_t bssid[6], const uint8_t *body, uint16_t body_len)
++{
++	if (!awdl.hook_ok || body_len > 1490) {
++		return -1;
++	}
++	static uint8_t req[24 + 1490];
++	hw_put16(req + 0, fc);
++	hw_put16(req + 2, body_len);
++	memcpy(req + 4, da, 6);
++	memcpy(req + 10, sa, 6);
++	memcpy(req + 16, bssid, 6);
++	hw_put16(req + 22, 0);
++	if (body_len) {
++		memcpy(req + 24, body, body_len);
++	}
++	return hw_ioctl_if(ifidx, 0x52415738u, NULL, req, 24u + body_len, NULL, 0);
++}
++
++static uint8_t
++awdl_en0_channel(void)
++{
++	if (hw_phase != HAKIOS_STA_JOINED || hw_target.frequency == 0) {
++		return 0;
++	}
++	if (hw_target.frequency >= 2412 && hw_target.frequency <= 2472) {
++		return (uint8_t)((hw_target.frequency - 2407) / 5);
++	}
++	if (hw_target.frequency >= 5180 && hw_target.frequency <= 5885) {
++		return (uint8_t)((hw_target.frequency - 5000) / 5);
++	}
++	return 0;
++}
++
++static uint8_t
++awdl_pick_wl1_ch_locked(void)
++{
++	int f = __atomic_load_n(&awdl_force_ch, __ATOMIC_ACQUIRE);
++	if (f > 0 && f <= 165) {
++		return (uint8_t)f;
++	}
++	/*
++	 * BCM4359 RSDB puts 5 GHz and 2.4 GHz on SEPARATE hardware radios (wl0 + wl1).
++	 * When en0 is on 5 GHz (e.g. ch 100/106), keep wl1 on 2.4 GHz social channel 6 so
++	 * wl0 handles 5 GHz (en0 + Slot-0 AWDL) and wl1 concurrently handles 2.4 GHz ch 6 AWDL!
++	 */
++	/* Keep wl1 on the opposite RSDB band from en0 so monitor mode never interferes with en0's radio. */
++	uint8_t e = awdl_en0_channel();
++	if (e > 0 && e <= 14) {
++		return 44;
++	}
++	return 6;
++}
++
++static void
++awdl_set_self_master(uint8_t ch)
++{
++	memcpy(awdl.master_mac, awdl.mac, 6);
++	memcpy(awdl.sync_mac, awdl.mac, 6);
++	awdl.master_metric = AWDL_SELF_METRIC;
++	awdl.master_counter = ++awdl.self_counter;
++	awdl.distance = 0;
++	awdl.master_chan = ch;
++	awdl.aw_base_us = awdl_now_us();
++	memset(awdl.chanseq, 0, sizeof(awdl.chanseq));
++	memset(awdl.chanseq_flags, 0, sizeof(awdl.chanseq_flags));
++	uint8_t en0_ch = awdl_en0_channel();
++	awdl.chanseq[0] = en0_ch ? en0_ch : ch;
++	awdl.chanseq_flags[0] = awdl_chflags_for_ch(awdl.chanseq[0]);
++	awdl.chanseq[2] = 149; awdl.chanseq_flags[2] = 0x80u;
++	awdl.chanseq[8] = 6;   awdl.chanseq_flags[8] = 0x51u;
++	awdl.chanseq[10] = 149; awdl.chanseq_flags[10] = 0x80u;
++}
++
++static void
++awdl_tune_locked(uint8_t ch)
++{
++	if (!awdl.if1_up || ch == 0 || ch == awdl.cur_ch) {
++		return;
++	}
++	uint32_t cs = awdl_chspec(ch);
++	if (hw_ioctl_if(1, WLC_SET_VAR, "chanspec", &cs, 4, NULL, 0) == 0) {
++		awdl.cur_ch = ch;
++	}
++}
++
++static void
++awdl_bringup_if1_locked(void)
++{
++	if (awdl.if1_up || !awdl.hook_ok || !awdl.configured || !__atomic_load_n(&awdl_want_enable, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	/* Wait until en0 has settled (joined or idle after initial scan) so RSDB assigns wl1 its own core cleanly. */
++	if (hw_phase == HAKIOS_STA_SCANNING || hw_phase == HAKIOS_STA_JOINING) {
++		return;
++	}
++	uint8_t ch = awdl_pick_wl1_ch_locked();
++	uint16_t cs = awdl_chspec(ch);
++	uint8_t ifadd[10];
++	memcpy(ifadd, awdl.mac, 6);
++	hw_put16(ifadd + 6, 2u);
++	hw_put16(ifadd + 8, cs);
++	int rc = hw_ioctl(WLC_SET_VAR, "p2p_ifadd", ifadd, sizeof(ifadd), NULL, 0);
++	if (rc != 0) {
++		printf("HEROLTE AWDL: p2p_ifadd(ch=%u) failed: %d\n", ch, rc);
++		return;
++	}
++	uint32_t one = 1, zero = 0, cs32 = cs, monv = (uint32_t)__atomic_load_n(&awdl_mon_mode, __ATOMIC_ACQUIRE);
++	(void)hw_ioctl_if(1, WLC_SET_VAR, "mpc", &zero, 4, NULL, 0);
++	int emon = hw_ioctl_if(1, 108, NULL, &monv, 4, NULL, 0);
++	int epro = hw_ioctl_if(1, 10, NULL, &one, 4, NULL, 0);
++	awdl_cur_mon = (int)monv;
++	int ech = hw_ioctl_if(1, WLC_SET_VAR, "chanspec", &cs32, 4, NULL, 0);
++	awdl.if1_up = true;
++	awdl.active = true;
++	awdl.cur_ch = ch;
++	awdl_set_self_master(ch);
++	printf("HEROLTE AWDL: RSDB wl1 (ifidx=1) UP ch=%u (cs=%#x) en0_ch=%u mac=%02x:%02x:%02x:%02x:%02x:%02x mon=%d pro=%d chrc=%d\n",
++	    ch, cs, awdl_en0_channel(), awdl.mac[0], awdl.mac[1], awdl.mac[2], awdl.mac[3], awdl.mac[4], awdl.mac[5], emon, epro, ech);
++}
++
++static void
++awdl_teardown_if1_locked(void)
++{
++	if (!awdl.if1_up) {
++		return;
++	}
++	uint32_t zero = 0;
++	(void)hw_ioctl_if(1, 108, NULL, &zero, 4, NULL, 0);
++	(void)hw_ioctl_if(0, 108, NULL, &zero, 4, NULL, 0);
++	(void)hw_ioctl_if(1, 10, NULL, &zero, 4, NULL, 0);
++	(void)hw_ioctl_if(0, 10, NULL, &zero, 4, NULL, 0);
++	awdl_cur_mon = 0;
++	(void)hw_ioctl(WLC_SET_VAR, "p2p_ifdel", awdl.mac, 6, NULL, 0);
++	awdl.if1_up = false;
++	awdl.active = false;
++	awdl.cur_ch = 0;
++	printf("HEROLTE AWDL: RSDB wl1 (ifidx=1) DOWN\n");
++}
++
++static uint16_t
++awdl_current_aw_seq(uint64_t now_us, uint16_t *out_tx_counter)
++{
++	uint64_t dt = now_us >= awdl.aw_base_us ? now_us - awdl.aw_base_us : 0;
++	uint64_t aw_steps = dt / 16384ull;
++	uint16_t seq = (uint16_t)((awdl.aw_seq + aw_steps) & 0xffffu);
++	if (out_tx_counter != NULL) {
++		/* TUs remaining until next 64-TU EAW boundary */
++		uint32_t tu_in_eaw = (uint32_t)((dt / 1024ull) & 63u);
++		*out_tx_counter = (uint16_t)(63u - tu_in_eaw);
++	}
++	return seq;
++}
++
++/*
++ * Build wire-accurate Apple iOS 16 AWDL Action Frame (verified against live 303-byte MIF capture):
++ *  - Fixed 16 B header (7f 00 17 f2 08 10 subtype 00 phy_tx target_tx)
++ *  - TLV 0x04 Sync Params (73 B: master_addr @ +21, aw_seq @ +29, opclass chanseq @ +39)
++ *  - TLV 0x05 Election Params v1 (21 B: distance @ +3, top_master @ +5, top_metric @ +11, self_metric @ +15)
++ *  - TLV 0x12 Channel Sequence (41 B: encoding 0x03 [ch, flags] @ +6)
++ *  - TLV 0x18 Election Params v2 (40 B: master @ +0, sync @ +6, counter @ +12, dist @ +16, metrics @ +20/+24)
++ *  - TLV 0x0c Data Path State (47 B: flags 0x9f23, "US\0", social 0x0007, infra_ch, unicast mac @ +15)
++ *  - TLV 0x15 Version (2 B: 0x34 0x02 = AWDL 3.4, iOS)
++ *  - TLV 0x10 ARPA ("hero2lte")
++ */
++static uint16_t
++awdl_build_af(uint8_t *out, uint8_t subtype, uint64_t now_us)
++{
++	uint16_t p = 0;
++	uint16_t tx_cnt = 0;
++	uint16_t cur_seq = awdl_current_aw_seq(now_us, &tx_cnt);
++	uint8_t slot = (uint8_t)((cur_seq >> 2) & 15u);
++	uint8_t next_ch = awdl.chanseq[slot] ? awdl.chanseq[slot] : awdl.cur_ch;
++	uint8_t en0_ch = awdl_en0_channel();
++
++	/* Fixed 16-byte header */
++	out[p++] = 0x7f; out[p++] = 0x00; out[p++] = 0x17; out[p++] = 0xf2;
++	out[p++] = 0x08; out[p++] = 0x10; out[p++] = subtype; out[p++] = 0x00;
++	hw_put32(out + p, (uint32_t)now_us); p += 4;
++	hw_put32(out + p, (uint32_t)now_us); p += 4;
++
++	/* TLV 0x04: Synchronization Parameters (73 B value) */
++	out[p++] = 0x04; hw_put16(out + p, 73); p += 2;
++	uint8_t *v4 = out + p;
++	memset(v4, 0, 73);
++	v4[0] = next_ch;                                        /* next AW channel */
++	hw_put16(v4 + 1, tx_cnt);                               /* tx_counter (TU) */
++	v4[3] = 0x00;                                           /* master_chan (0 when opclass used) */
++	v4[4] = 0x00;                                           /* guard time */
++	hw_put16(v4 + 5, 16);                                   /* AW period (16 TU) */
++	hw_put16(v4 + 7, 110);                                  /* AF period (110 TU) */
++	hw_put16(v4 + 9, 0x1800);                               /* flags */
++	hw_put16(v4 + 11, 16);                                  /* AW ext len */
++	hw_put16(v4 + 13, 16);                                  /* AW common len */
++	hw_put16(v4 + 15, 0);                                   /* remaining AW len */
++	v4[17] = 3; v4[18] = 3; v4[19] = 3; v4[20] = 3;         /* min/max ext */
++	memcpy(v4 + 21, awdl.master_mac, 6);                    /* master_addr @ +21 */
++	v4[27] = 0x04;                                          /* presence mode */
++	v4[28] = 0x00;                                          /* reserved */
++	hw_put16(v4 + 29, cur_seq);                             /* aw_seq @ +29 */
++	hw_put16(v4 + 31, 0);                                   /* ap_align_delta */
++	v4[33] = 15;                                            /* count - 1 */
++	v4[34] = 1;                                             /* encoding: opclass 2B/slot */
++	v4[35] = 0;                                             /* dup_count */
++	v4[36] = 3;                                             /* step_count (4 EAWs) */
++	hw_put16(v4 + 37, 0xffff);                              /* fill_channel */
++	uint8_t my_ch[16];
++	uint8_t my_fl[16];
++	uint8_t ach = awdl.cur_ch ? awdl.cur_ch : 6;
++	for (unsigned i = 0; i < 16; i++) {
++		my_ch[i] = ach;
++		my_fl[i] = ach <= 14 ? 0x51u : 0x80u;
++		v4[39 + i * 2] = awdl_opclass_for_ch(ach);
++		v4[39 + i * 2 + 1] = awdl_opchan_for_ch(ach);
++	}
++	p += 73;
++
++	/* TLV 0x05: Election Parameters v1 (21 B value) */
++	out[p++] = 0x05; hw_put16(out + p, 21); p += 2;
++	uint8_t *v5 = out + p;
++	memset(v5, 0, 21);
++	v5[3] = awdl.distance;                                  /* distance @ +3 */
++	memcpy(v5 + 5, awdl.master_mac, 6);                     /* top_master @ +5 */
++	hw_put32(v5 + 11, awdl.master_metric);                  /* top_metric @ +11 */
++	hw_put32(v5 + 15, AWDL_SELF_METRIC);                    /* self_metric @ +15 */
++	p += 21;
++
++	/* TLV 0x12: Channel Sequence (41 B value) */
++	out[p++] = 0x12; hw_put16(out + p, 41); p += 2;
++	uint8_t *v12 = out + p;
++	memset(v12, 0, 41);
++	v12[0] = 15; v12[1] = 3; v12[2] = 0; v12[3] = 3;
++	hw_put16(v12 + 4, 0xffff);
++	for (unsigned i = 0; i < 16; i++) {
++		v12[6 + i * 2] = my_ch[i];
++		v12[6 + i * 2 + 1] = my_fl[i];
++	}
++	p += 41;
++
++	/* TLV 0x18: Election Parameters v2 (40 B value) */
++	out[p++] = 0x18; hw_put16(out + p, 40); p += 2;
++	uint8_t *v18 = out + p;
++	memset(v18, 0, 40);
++	memcpy(v18 + 0, awdl.master_mac, 6);
++	memcpy(v18 + 6, awdl.sync_mac, 6);
++	hw_put32(v18 + 12, awdl.master_counter);
++	hw_put32(v18 + 16, awdl.distance);
++	hw_put32(v18 + 20, awdl.master_metric);
++	hw_put32(v18 + 24, AWDL_SELF_METRIC);
++	hw_put32(v18 + 36, awdl.self_counter);
++	p += 40;
++
++	/* TLV 0x0c: Data Path State (47 B value) */
++	out[p++] = 0x0c; hw_put16(out + p, 47); p += 2;
++	uint8_t *vc = out + p;
++	memset(vc, 0, 47);
++	hw_put16(vc + 0, 0x9f23);
++	vc[2] = 'U'; vc[3] = 'S'; vc[4] = 0;
++	hw_put16(vc + 5, 0x0007u);                              /* social ch 6, 44, 149 (required by Apple AWDL) */
++	/* Keep infra_bssid/infra_ch cleared so Apple peers send AWDL Data on our ch 6 RSDB channel. */
++	(void)en0_ch;
++	memcpy(vc + 15, awdl.mac, 6);
++	p += 47;
++
++	/* TLV 0x07: Service Parameters (9 B, matching live iOS 16 capture) */
++	out[p++] = 0x07; hw_put16(out + p, 9); p += 2;
++	out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x6f; out[p++] = 0x00;
++	out[p++] = 0x17; out[p++] = 0xff; out[p++] = 0xff; out[p++] = 0x00; out[p++] = 0x00;
++
++	/* TLV 0x11: VHT Capabilities (omitted by default so peers use 20 MHz 1SS OFDM/HT) */
++	if (0 && awdl.cur_ch > 14) {
++		out[p++] = 0x11; hw_put16(out + p, 14); p += 2;
++		static const uint8_t vht_cap[14] = {
++			0xbf, 0x0c, 0x32, 0x00, 0x80, 0x03, 0xfe, 0xff, 0x00, 0x00, 0xfe, 0xff, 0x00, 0x00
++		};
++		memcpy(out + p, vht_cap, sizeof(vht_cap)); p += sizeof(vht_cap);
++	}
++
++	/* TLV 0x15: Version (2 B: AWDL 3.4, iOS class 2) */
++	out[p++] = 0x15; hw_put16(out + p, 2); p += 2;
++	out[p++] = 0x34;
++	out[p++] = 0x02;
++
++	/* TLV 0x10: ARPA ("hero2lte") */
++	out[p++] = 0x10; hw_put16(out + p, 11); p += 2;
++	out[p++] = 3; out[p++] = 8;
++	memcpy(out + p, "hero2lte", 8); p += 8;
++	out[p++] = 0;
++	return p;
++}
++
++static int
++awdl_mac_cmp(const uint8_t a[6], const uint8_t b[6])
++{
++	for (unsigned i = 0; i < 6; i++) {
++		if (a[i] != b[i]) {
++			return a[i] > b[i] ? 1 : -1;
++		}
++	}
++	return 0;
++}
++
++static void
++awdl_parse_af(const uint8_t *sa, const uint8_t *body, uint32_t blen)
++{
++	if (blen < 16 || body[0] != 0x7f || body[1] != 0x00 || body[2] != 0x17 ||
++	    body[3] != 0xf2 || body[4] != 0x08) {
++		return;
++	}
++	awdl.rx_af++;
++	uint64_t now = awdl_now_us();
++	awdl.last_peer_rx_us = now;
++
++	struct awdl_peer *peer = NULL;
++	for (unsigned i = 0; i < AWDL_MAX_PEERS; i++) {
++		if (awdl.peers[i].valid && memcmp(awdl.peers[i].mac, sa, 6) == 0) {
++			peer = &awdl.peers[i];
++			break;
++		}
++	}
++	if (peer == NULL) {
++		unsigned oldest = 0;
++		for (unsigned i = 0; i < AWDL_MAX_PEERS; i++) {
++			if (!awdl.peers[i].valid) {
++				oldest = i;
++				break;
++			}
++			if (awdl.peers[i].last_seen_us < awdl.peers[oldest].last_seen_us) {
++				oldest = i;
++			}
++		}
++		peer = &awdl.peers[oldest];
++		memset(peer, 0, sizeof(*peer));
++		peer->valid = true;
++		memcpy(peer->mac, sa, 6);
++		memcpy(peer->master_mac, sa, 6);
++		peer->master_chan = awdl.cur_ch ? awdl.cur_ch : 6;
++		printf("HEROLTE AWDL: discovered peer %02x:%02x:%02x:%02x:%02x:%02x (subtype=%#x len=%u)\n",
++		    sa[0], sa[1], sa[2], sa[3], sa[4], sa[5], body[6], blen);
++	}
++	peer->last_seen_us = now;
++
++	uint32_t pos = 16;
++	while (pos + 3 <= blen) {
++		uint8_t t = body[pos];
++		uint16_t tl = (uint16_t)(body[pos + 1] | ((uint16_t)body[pos + 2] << 8));
++		pos += 3;
++		if (pos + tl > blen) {
++			break;
++		}
++		const uint8_t *v = body + pos;
++		if (t == 0x04 && tl >= 31) {
++			peer->tx_counter = (uint16_t)(v[1] | ((uint16_t)v[2] << 8));
++			if (v[0] != 0) peer->master_chan = v[0];
++			if (v[3] != 0) peer->master_chan = v[3];
++			memcpy(peer->master_mac, v + 21, 6);
++			peer->aw_seq = (uint16_t)(v[29] | ((uint16_t)v[30] << 8));
++			if (tl >= 71 && v[33] == 15 && v[34] == 1) {
++				for (unsigned i = 0; i < 16; i++) {
++					peer->chanseq[i] = v[39 + i * 2 + 1];
++				}
++			} else if (tl >= 55 && v[33] == 15 && v[34] == 0) {
++				memcpy(peer->chanseq, v + 39, 16);
++			}
++		} else if (t == 0x05 && tl >= 19) {
++			peer->distance = v[3];
++			memcpy(peer->master_mac, v + 5, 6);
++			peer->master_metric = (uint32_t)v[11] | ((uint32_t)v[12] << 8) |
++			    ((uint32_t)v[13] << 16) | ((uint32_t)v[14] << 24);
++			peer->self_metric = (uint32_t)v[15] | ((uint32_t)v[16] << 8) |
++			    ((uint32_t)v[17] << 16) | ((uint32_t)v[18] << 24);
++		} else if (t == 0x18 && tl >= 28) {
++			memcpy(peer->master_mac, v + 0, 6);
++			peer->master_counter = (uint32_t)v[12] | ((uint32_t)v[13] << 8) |
++			    ((uint32_t)v[14] << 16) | ((uint32_t)v[15] << 24);
++			peer->distance = v[16];
++			peer->master_metric = (uint32_t)v[20] | ((uint32_t)v[21] << 8) |
++			    ((uint32_t)v[22] << 16) | ((uint32_t)v[23] << 24);
++			peer->self_metric = (uint32_t)v[24] | ((uint32_t)v[25] << 8) |
++			    ((uint32_t)v[26] << 16) | ((uint32_t)v[27] << 24);
++		} else if (t == 0x12 && tl >= 38 && v[0] == 15 && v[1] == 3) {
++			for (unsigned i = 0; i < 16; i++) {
++				peer->chanseq[i] = v[6 + i * 2];
++				peer->chanseq_flags[i] = v[6 + i * 2 + 1];
++			}
++		}
++		pos += tl;
++	}
++
++	bool better = peer->master_metric > awdl.master_metric ||
++	    (peer->master_metric == awdl.master_metric && awdl_mac_cmp(peer->master_mac, awdl.master_mac) > 0);
++	bool same_master = memcmp(peer->master_mac, awdl.master_mac, 6) == 0;
++	if (better || same_master) {
++		if (!same_master) {
++			printf("HEROLTE AWDL: synced to Master %02x:%02x:%02x:%02x:%02x:%02x metric=%u aw_seq=%#x chseq=[%u,%u,%u,%u..%u,%u]\n",
++			    peer->master_mac[0], peer->master_mac[1], peer->master_mac[2],
++			    peer->master_mac[3], peer->master_mac[4], peer->master_mac[5],
++			    peer->master_metric, peer->aw_seq,
++			    peer->chanseq[0], peer->chanseq[1], peer->chanseq[2], peer->chanseq[3],
++			    peer->chanseq[8], peer->chanseq[10]);
++		}
++		memcpy(awdl.master_mac, peer->master_mac, 6);
++		memcpy(awdl.sync_mac, peer->mac, 6);
++		awdl.master_metric = peer->master_metric;
++		awdl.master_counter = peer->master_counter;
++		awdl.distance = (uint8_t)(peer->distance + 1);
++		awdl.aw_seq = (uint16_t)(peer->aw_seq & ~3u);
++		uint64_t el_tu = peer->tx_counter <= 64 ? (64u - peer->tx_counter) : 0;
++		awdl.aw_base_us = now > el_tu * 1024ull ? now - el_tu * 1024ull : now;
++		memcpy(awdl.chanseq, peer->chanseq, 16);
++		memcpy(awdl.chanseq_flags, peer->chanseq_flags, 16);
++		if (peer->master_chan != 0) {
++			awdl.master_chan = peer->master_chan;
++		}
++		awdl.last_master_us = now;
++	}
++}
++
++static bool
++awdl_is_monitor_on(void)
++{
++	return awdl.if1_up;
++}
++
++static void
++awdl_rx_80211(const volatile uint8_t *f, uint32_t len, uint8_t ifidx, uint16_t rx_flags)
++{
++	(void)ifidx;
++	(void)rx_flags;
++	awdl.rx_80211++;
++	if (!awdl.active || len < 24 || len > HW_FRAME) {
++		return;
++	}
++	static uint8_t raw[HW_FRAME];
++	for (uint32_t i = 0; i < len; i++) {
++		raw[i] = f[i];
++	}
++	/* Auto-detect optional BCM4359 monitor(2) prefix header (e.g. radiotap / wl_rxsts) before 802.11 MAC hdr */
++	uint32_t m_off = 0;
++	{
++		static unsigned any_data_log;
++		if (0 && any_data_log < 1) {
++			any_data_log++;
++			printf("HEROLTE AWDL ANY_DATA #%u fc=%02x%02x len=%u a1=%02x:%02x:%02x:%02x:%02x:%02x a2=%02x:%02x:%02x:%02x:%02x:%02x a3=%02x:%02x:%02x:%02x:%02x:%02x\n",
++			    any_data_log, raw[0], raw[1], len,
++			    raw[4], raw[5], raw[6], raw[7], raw[8], raw[9],
++			    raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
++			    raw[16], raw[17], raw[18], raw[19], raw[20], raw[21]);
++		}
++	}
++	if (memcmp(raw + 16, awdl_bssid, 6) != 0) {
++		bool found_bssid = false;
++		for (uint32_t k = 17; k + 6 <= len && k <= 96; k++) {
++			if (raw[k] == 0x00 && raw[k+1] == 0x25 && raw[k+2] == 0x00 &&
++			    raw[k+3] == 0xff && raw[k+4] == 0x94 && raw[k+5] == 0x73) {
++				m_off = k - 16;
++				found_bssid = true;
++				break;
++			}
++		}
++		if (!found_bssid) {
++			/* Also log if ANY frame matches a known AWDL peer MAC (in case BSSID differs!) */
++			static unsigned peer_other_log;
++			if (0 && peer_other_log < 1) {
++				for (unsigned pi = 0; pi < AWDL_MAX_PEERS; pi++) {
++					if (!awdl.peers[pi].valid) continue;
++					for (uint32_t k = 4; k + 6 <= len && k <= 80; k++) {
++						if ((memcmp(raw + k, awdl.peers[pi].mac, 6) == 0 || memcmp(raw + k, awdl.mac, 6) == 0) && raw[0] != 0x80 && raw[0] != 0xd0 && raw[0] != 0xd4) {
++							peer_other_log++;
++							printf("HEROLTE AWDL PEER_OTHER #%u k=%u len=%u b0..23=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++							    peer_other_log, k, len,
++							    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
++							    raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
++							    raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23]);
++							break;
++						}
++					}
++				}
++			}
++			awdl.rx_other++;
++			return;
++		}
++		static unsigned moff_log;
++		if (moff_log++ < 4) {
++			printf("HEROLTE AWDL: monitor prefix m_off=%u bytes (fc=%02x%02x)\n", m_off, raw[m_off], raw[m_off + 1]);
++		}
++	}
++	const uint8_t *mp = raw + m_off;
++	uint32_t mlen = len - m_off;
++	uint8_t fc0 = mp[0], fc1 = mp[1];
++	uint8_t ftype = (fc0 >> 2) & 3;
++	uint8_t fsub  = (fc0 >> 4) & 0xf;
++	if (memcmp(mp + 10, awdl.mac, 6) == 0) {
++		return;
++	}
++	if (ftype == 0 && fsub == 13) {
++		uint32_t hdr = 24;
++		if (mlen > hdr + 16) {
++			awdl_parse_af(mp + 10, mp + hdr, mlen - hdr);
++		}
++		return;
++	}
++	if (ftype == 2) {
++		static unsigned rxd_raw_log;
++		if (rxd_raw_log++ < 4) {
++			printf("HEROLTE AWDL RAW_DATA #%u fc=%02x%02x moff=%u mlen=%u da=%02x:%02x:%02x:%02x:%02x:%02x sa=%02x:%02x:%02x:%02x:%02x:%02x p24=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++			    rxd_raw_log, fc0, fc1, m_off, mlen,
++			    mp[4], mp[5], mp[6], mp[7], mp[8], mp[9],
++			    mp[10], mp[11], mp[12], mp[13], mp[14], mp[15],
++			    mlen > 24 ? mp[24] : 0, mlen > 25 ? mp[25] : 0, mlen > 26 ? mp[26] : 0, mlen > 27 ? mp[27] : 0,
++			    mlen > 28 ? mp[28] : 0, mlen > 29 ? mp[29] : 0, mlen > 30 ? mp[30] : 0, mlen > 31 ? mp[31] : 0,
++			    mlen > 32 ? mp[32] : 0, mlen > 33 ? mp[33] : 0, mlen > 34 ? mp[34] : 0, mlen > 35 ? mp[35] : 0,
++			    mlen > 36 ? mp[36] : 0, mlen > 37 ? mp[37] : 0, mlen > 38 ? mp[38] : 0, mlen > 39 ? mp[39] : 0,
++			    mlen > 40 ? mp[40] : 0, mlen > 41 ? mp[41] : 0);
++		}
++	}
++	if (ftype == 2 && (fc1 & 3) == 0) {
++		uint32_t hdr = 24;
++		if (fsub & 8) hdr += 2;
++		if (fc1 & 0x80) hdr += 4;
++		if (mlen < hdr + 16) {
++			return;
++		}
++		if (memcmp(mp + hdr, awdl_llc, 8) != 0) {
++			return;
++		}
++		const uint8_t *ah = mp + hdr + 8;
++		if (ah[0] != 0x03 || ah[1] != 0x04) {
++			return;
++		}
++		uint32_t pay_len = mlen - (hdr + 16);
++		if (ah[6] == 0x86 && ah[7] == 0xdd && pay_len >= 44) {
++			uint16_t ip6_plen = (uint16_t)(((uint16_t)ah[12] << 8) | ah[13]);
++			uint32_t ip6_tot = 40u + ip6_plen;
++			if (ip6_tot <= pay_len) {
++				pay_len = ip6_tot;
++			}
++		}
++		if (14u + pay_len > HAKIOS_NET_FRAME_MAX) {
++			return;
++		}
++		awdl.rx_data++;
++		awdl.last_peer_rx_us = awdl_now_us();
++		static unsigned rxd_log;
++		if (rxd_log++ < 12) {
++			printf("HEROLTE AWDL RX DATA #%u sa=%02x:%02x:%02x:%02x:%02x:%02x et=%02x%02x len=%u nh=%u\n",
++			    rxd_log, mp[10], mp[11], mp[12], mp[13], mp[14], mp[15], ah[6], ah[7], pay_len,
++			    pay_len >= 7 ? ah[14] : 0);
++		}
++		lck_mtx_lock(&awdl_q_lock);
++		if (awdl_rxq_in - awdl_rxq_out < AWDL_RXQ_SLOTS) {
++			unsigned slot = awdl_rxq_in % AWDL_RXQ_SLOTS;
++			uint8_t *eth = awdl_rxq_buf[slot];
++			memcpy(eth + 0, mp + 4, 6);
++			memcpy(eth + 6, mp + 10, 6);
++			eth[12] = ah[6]; eth[13] = ah[7];
++			memcpy(eth + 14, ah + 8, pay_len);
++			awdl_rxq_len[slot] = (uint16_t)(14u + pay_len);
++			awdl_rxq_in++;
++		}
++		lck_mtx_unlock(&awdl_q_lock);
++	}
++}
++
++bool
++herolte_awdl_tx_eth(const uint8_t *frame, size_t length)
++{
++	if (!awdl.active || length < 14 || length > HAKIOS_NET_FRAME_MAX) {
++		return false;
++	}
++	bool queued = false;
++	lck_mtx_lock(&awdl_q_lock);
++	if (awdl_txq_in - awdl_txq_out < AWDL_TXQ_SLOTS) {
++		unsigned slot = awdl_txq_in % AWDL_TXQ_SLOTS;
++		memcpy(awdl_txq_buf[slot], frame, length);
++		awdl_txq_len[slot] = (uint16_t)length;
++		awdl_txq_ts[slot] = awdl_now_us();
++		awdl_txq_in++;
++		queued = true;
++	}
++	lck_mtx_unlock(&awdl_q_lock);
++	if (queued) {
++		thread_wakeup((event_t)&hw_service_ev);
++	}
++	return queued;
++}
++
++void
++herolte_awdl_configure(const uint8_t mac[6], bool enable)
++{
++	if (mac != NULL) {
++		memcpy(awdl.mac, mac, 6);
++		awdl.configured = enable;
++		thread_wakeup((event_t)&hw_service_ev);
++	}
++}
++
++static bool
++awdl_on_en0_band(uint8_t ch)
++{
++	uint8_t e = awdl_en0_channel();
++	return e > 14 && ch > 14 && (ch >= e ? ch - e : e - ch) <= 12;
++}
++
++static uint8_t
++awdl_pick_tx_ifidx(uint64_t now_us)
++{
++	(void)now_us;
++	if (awdl_cur_direct > 0) return 0;
++	int f = __atomic_load_n(&awdl_force_ch, __ATOMIC_ACQUIRE);
++	if (f > 14 && awdl_on_en0_band((uint8_t)f)) return 0;
++	return 1;
++}
++
++static bool
++awdl_tick_locked(void)
++{
++	bool did_work = false;
++	int want = __atomic_load_n(&awdl_want_enable, __ATOMIC_ACQUIRE);
++	bool sta_busy = (hw_phase == HAKIOS_STA_SCANNING || hw_phase == HAKIOS_STA_JOINING);
++	if ((!want || sta_busy) && awdl.if1_up) {
++		awdl_teardown_if1_locked();
++		return false;
++	}
++	if (want && awdl.configured && !awdl.if1_up && awdl.hook_ok) {
++		awdl_bringup_if1_locked();
++	}
++	if (!awdl.active || !awdl.if1_up) {
++		return false;
++	}
++	uint64_t now = awdl_now_us();
++	if (awdl.distance > 0 && now - awdl.last_master_us > 5000000ull) {
++		awdl_set_self_master(awdl_pick_wl1_ch_locked());
++	}
++	int want_dir = __atomic_load_n(&awdl_direct_ch, __ATOMIC_ACQUIRE);
++	if (want_dir != awdl_cur_direct) {
++		awdl_cur_direct = want_dir;
++		if (want_dir == 6 || want_dir == 44 || want_dir == 149) {
++			uint32_t zero = 0, one = 1, monv = (uint32_t)__atomic_load_n(&awdl_mon_mode, __ATOMIC_ACQUIRE);
++			uint32_t cs = awdl_chspec((uint8_t)want_dir);
++			bool was_joined = (hw_phase == HAKIOS_STA_JOINED);
++			hw_leave_locked();
++			if (was_joined) awdl_direct_notify_lost = true;
++			IOSleep(40);
++			(void)hw_setint("mpc", 0);
++			(void)hw_ioctl_if(0, 10, NULL, &one, 4, NULL, 0);
++			int em = hw_ioctl_if(0, 108, NULL, &monv, 4, NULL, 0);
++			int ec = hw_ioctl_if(0, WLC_SET_VAR, "chanspec", &cs, 4, NULL, 0);
++			(void)hw_ioctl_if(1, WLC_SET_VAR, "chanspec", &cs, 4, NULL, 0);
++			uint32_t got = 0;
++			(void)hw_ioctl_if(0, WLC_GET_VAR, "chanspec", NULL, 0, &got, 4);
++			awdl.cur_ch = (uint8_t)want_dir;
++			printf("HEROLTE AWDL DIRECT: wl0 on ch=%d (req=%#x rc=%d got=%#x mon=%d)\n", want_dir, cs, ec, got, em);
++			(void)zero;
++		} else if (want_dir == 0) {
++			uint32_t zero = 0;
++			(void)hw_ioctl_if(0, 108, NULL, &zero, 4, NULL, 0);
++			(void)hw_ioctl_if(0, 10, NULL, &zero, 4, NULL, 0);
++			printf("HEROLTE AWDL DIRECT: off (wl0 restored to normal STA)\n");
++		}
++	}
++	int want_mon = __atomic_load_n(&awdl_mon_mode, __ATOMIC_ACQUIRE);
++	if (want_mon != awdl_cur_mon && want_mon >= 0 && want_mon <= 3) {
++		uint32_t mv = (uint32_t)want_mon;
++		(void)hw_ioctl_if(1, 108, NULL, &mv, 4, NULL, 0);
++		if (awdl_cur_direct > 0) (void)hw_ioctl_if(0, 108, NULL, &mv, 4, NULL, 0);
++		awdl_cur_mon = want_mon;
++	}
++	if (awdl_cur_direct == 0) {
++		uint8_t want_ch = awdl_pick_wl1_ch_locked();
++		if (awdl_on_en0_band(want_ch)) {
++			awdl.cur_ch = want_ch; /* wl0 is already on en0's 5 GHz band! */
++		} else if (want_ch != awdl.cur_ch) {
++			awdl_tune_locked(want_ch);
++		}
++	}
++	uint8_t tx_if = awdl_pick_tx_ifidx(now);
++	/* Transmit PSF every 110 TU (~112640 us) on active AWDL radio (and on wl0 if en0 shares Master's slot!) */
++	if (now - awdl.last_psf_us >= 112640ull) {
++		static uint8_t af_buf[448];
++		awdl.last_psf_us = now;
++		uint16_t alen = awdl_build_af(af_buf, 0x00, now);
++		if (awdl_raw8_tx_locked(tx_if, 0x00d0u, awdl_bcast, awdl.mac, awdl_bssid, af_buf, alen) == 0) {
++			awdl.tx_psf++;
++		} else {
++			awdl.tx_err++;
++		}
++		did_work = true;
++	}
++	/* Transmit MIF every 64 TU (~65536 us) */
++	if (now - awdl.last_mif_us >= 65536ull) {
++		static uint8_t mif_buf[448];
++		awdl.last_mif_us = now;
++		uint16_t mlen = awdl_build_af(mif_buf, 0x03, now);
++		if (awdl_raw8_tx_locked(tx_if, 0x00d0u, awdl_bcast, awdl.mac, awdl_bssid, mif_buf, mlen) == 0) {
++			awdl.tx_mif++;
++		} else {
++			awdl.tx_err++;
++		}
++		did_work = true;
++	}
++	/*
++	 * Peer-synchronized AWDL Data TX drain on wl1 (ch 6):
++	 * Only flush when a peer was heard on ch 6 within the last 55 ms (peer AW is open NOW!),
++	 * OR if the head packet has waited > 1.2 s (fallback flush so multicast/idle TX still goes out).
++	 * Transmit each unicast/multicast frame 2x with the same AWDL data_seq (Apple deduplicates by seq).
++	 */
++	bool peer_awake = (awdl.last_peer_rx_us != 0 && now >= awdl.last_peer_rx_us && (now - awdl.last_peer_rx_us) <= 70000ull);
++	for (unsigned sent = 0; sent < 12; sent++) {
++		static uint8_t eth[HAKIOS_NET_FRAME_MAX];
++		static uint8_t body[18 + HAKIOS_NET_FRAME_MAX];
++		uint16_t elen = 0;
++		bool has_more = false;
++		lck_mtx_lock(&awdl_q_lock);
++		if (awdl_txq_out != awdl_txq_in) {
++			unsigned slot = awdl_txq_out % AWDL_TXQ_SLOTS;
++			uint64_t age = now >= awdl_txq_ts[slot] ? now - awdl_txq_ts[slot] : 0;
++			if (peer_awake || awdl.distance == 0 || age >= 350000ull) {
++				elen = awdl_txq_len[slot];
++				memcpy(eth, awdl_txq_buf[slot], elen);
++				awdl_txq_out++;
++			} else {
++				has_more = true;
++			}
++		}
++		lck_mtx_unlock(&awdl_q_lock);
++		if (has_more) {
++			/* Keep polling fast (1 ms) while waiting for the peer's next ch 6 window! */
++			did_work = true;
++			break;
++		}
++		if (elen < 14 || elen - 14 + 18 > 1490) {
++			break;
++		}
++		uint16_t plen = (uint16_t)(elen - 14);
++		body[0] = 0x00; body[1] = 0x00;
++		memcpy(body + 2, awdl_llc, 8);
++		body[10] = 0x03; body[11] = 0x04;
++		uint16_t seq = ++awdl.data_seq;
++		body[12] = (uint8_t)(seq & 0xff); body[13] = (uint8_t)(seq >> 8);
++		body[14] = 0; body[15] = 0;
++		body[16] = eth[12]; body[17] = eth[13];
++		memcpy(body + 18, eth + 14, plen);
++		int rc = awdl_raw8_tx_locked(tx_if, 0x0088u, eth, awdl.mac, awdl_bssid, body, (uint16_t)(18u + plen));
++		if (rc == 0) {
++			(void)awdl_raw8_tx_locked(tx_if, 0x0088u, eth, awdl.mac, awdl_bssid, body, (uint16_t)(18u + plen));
++			awdl.tx_data++;
++		} else {
++			awdl.tx_err++;
++		}
++		did_work = true;
++	}
++	return did_work;
++}
++
++static void
++awdl_deliver_rx_unlocked(void)
++{
++	/* Register any newly discovered AWDL peers into XNU's IPv6 ND6 neighbor cache (IFEF_IPV6_ND6ALT) */
++	for (unsigned i = 0; i < AWDL_MAX_PEERS; i++) {
++		if (awdl.peers[i].valid && !awdl.peers[i].nd6_added) {
++			awdl.peers[i].nd6_added = true;
++			hakios_awdl_peer_add(awdl.peers[i].mac);
++		}
++	}
++	for (unsigned n = 0; n < 16; n++) {
++		static uint8_t eth[HAKIOS_NET_FRAME_MAX];
++		uint16_t elen = 0;
++		lck_mtx_lock(&awdl_q_lock);
++		if (awdl_rxq_out != awdl_rxq_in) {
++			unsigned slot = awdl_rxq_out % AWDL_RXQ_SLOTS;
++			elen = awdl_rxq_len[slot];
++			memcpy(eth, awdl_rxq_buf[slot], elen);
++			awdl_rxq_out++;
++		}
++		lck_mtx_unlock(&awdl_q_lock);
++		if (elen < 14) {
++			break;
++		}
++		hakios_awdl_input(eth, elen);
++	}
++}
++
++static volatile int awdl_cnt_req;
++
++static void
++awdl_dump_hw_counters_locked(void)
++{
++	static uint32_t c0[256], c1[256];
++	uint32_t ch0 = 0, ch1 = 0;
++	memset(c0, 0, sizeof(c0)); memset(c1, 0, sizeof(c1));
++	int e_ch0 = hw_ioctl_if(0, WLC_GET_VAR, "chanspec", NULL, 0, &ch0, 4);
++	int e_ch1 = hw_ioctl_if(1, WLC_GET_VAR, "chanspec", NULL, 0, &ch1, 4);
++	int e0 = hw_ioctl_if(0, WLC_GET_VAR, "counters", NULL, 0, c0, sizeof(c0));
++	int e1 = hw_ioctl_if(1, WLC_GET_VAR, "counters", NULL, 0, c1, sizeof(c1));
++	printf("HEROLTE AWDL HW: wl0 ch=%#x(%d) cnt=%d(txf=%u txctl=%u txerr=%u rxf=%u) | wl1 ch=%#x(%d) cnt=%d(txf=%u txctl=%u txerr=%u rxf=%u)\n",
++	    ch0, e_ch0, e0, c0[1], c0[5], c0[4], c0[14],
++	    ch1, e_ch1, e1, c1[1], c1[5], c1[4], c1[14]);
++}
++
++static int
++sysctl_herolte_awdl_stats SYSCTL_HANDLER_ARGS
++{
++	int v = 0;
++	int err = sysctl_handle_int(oidp, &v, 0, req);
++	if (!err && req->newptr && v != 0) {
++		unsigned peers = 0;
++		for (unsigned i = 0; i < AWDL_MAX_PEERS; i++) peers += awdl.peers[i].valid;
++		printf("HEROLTE AWDL STATS: active=%d if1=%d ch=%u master=%02x:%02x:%02x:%02x:%02x:%02x(m=%u d=%u) peers=%u | "
++		    "tx psf=%llu mif=%llu data=%llu err=%llu | rx 80211=%llu af=%llu data=%llu other=%llu\n",
++		    awdl.active, awdl.if1_up, awdl.cur_ch,
++		    awdl.master_mac[0], awdl.master_mac[1], awdl.master_mac[2],
++		    awdl.master_mac[3], awdl.master_mac[4], awdl.master_mac[5],
++		    awdl.master_metric, awdl.distance, peers,
++		    (unsigned long long)awdl.tx_psf, (unsigned long long)awdl.tx_mif,
++		    (unsigned long long)awdl.tx_data, (unsigned long long)awdl.tx_err,
++		    (unsigned long long)awdl.rx_80211, (unsigned long long)awdl.rx_af,
++		    (unsigned long long)awdl.rx_data, (unsigned long long)awdl.rx_other);
++		if (v >= 2) {
++			__atomic_store_n(&awdl_cnt_req, 1, __ATOMIC_RELEASE);
++			thread_wakeup((event_t)&hw_service_ev);
++		}
++	}
++	return err;
++}
++SYSCTL_INT(_kern, OID_AUTO, herolte_awdl_enable, CTLFLAG_RW | CTLFLAG_LOCKED, (int *)&awdl_want_enable, 0,
++    "Enable BCM4359 RSDB AWDL radio engine");
++SYSCTL_INT(_kern, OID_AUTO, herolte_awdl_ch, CTLFLAG_RW | CTLFLAG_LOCKED, (int *)&awdl_force_ch, 0,
++    "Force AWDL channel (0=auto, 6/44/149)");
++SYSCTL_INT(_kern, OID_AUTO, herolte_awdl_mon, CTLFLAG_RW | CTLFLAG_LOCKED, (int *)&awdl_mon_mode, 0,
++    "BCM4359 monitor mode (1/2/3)");
++SYSCTL_INT(_kern, OID_AUTO, herolte_awdl_direct, CTLFLAG_RW | CTLFLAG_LOCKED, (int *)&awdl_direct_ch, 0,
++    "Dedicate wl0 directly to AWDL channel (0=off, 6/44/149)");
++SYSCTL_PROC(_kern, OID_AUTO, herolte_awdl_stats, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_herolte_awdl_stats, "I", "Print AWDL radio statistics to kernel log");
++
+ /*
+  * Fourth step, WPA2. Samsung's firmware has no supplicant of its own (sup_wpa answers -23, BCME_UNSUPPORTED: Android runs
+  * wpa_supplicant), so the 4-way handshake is ours, as wpa_supplicant's (IEEE 802.11-2016 12.7.6), and the keys go to the
+@@ -1412,7 +2455,7 @@ struct hw_txq_frame {
+ static LCK_MTX_DECLARE(hw_txq_lock, &hw_lock_group);
+ static struct hw_txq_frame *hw_txq;
+ static uint32_t hw_txq_in, hw_txq_out;
+-static int hw_service_ev;
++/* hw_service_ev declared above */
+ 
+ static bool
+ hw_link_transmit(mbuf_t packet, size_t length)
+@@ -1493,6 +2536,14 @@ hw_sta_power(bool on)
+ static int
+ hw_sta_scan(const struct hakios_sta_scan *what)
+ {
++	if (__atomic_load_n(&awdl_direct_ch, __ATOMIC_ACQUIRE) > 0) {
++		return EBUSY;
++	}
++	lck_mtx_lock(&hw_lock);
++	if (awdl.if1_up) {
++		awdl_teardown_if1_locked();
++	}
++	lck_mtx_unlock(&hw_lock);
+ 	uint8_t escan[72] = { 0 };
+ 	uint32_t v = 1, minus = 0xffffffffu, slen = what->ssid_length <= 32 ? what->ssid_length : 0;
+ 	uint16_t action = 1, sync = 0x1234;
+@@ -1545,6 +2596,14 @@ hw_sta_heard(void (*each)(const struct hakios_sta_bss *bss, void *context), void
+ static int
+ hw_sta_join(const struct hakios_sta_join *what)
+ {
++	if (__atomic_load_n(&awdl_direct_ch, __ATOMIC_ACQUIRE) > 0) {
++		return EBUSY;
++	}
++	lck_mtx_lock(&hw_lock);
++	if (awdl.if1_up) {
++		awdl_teardown_if1_locked();
++	}
++	lck_mtx_unlock(&hw_lock);
+ 	const struct hakios_sta_bss *found = NULL;
+ 	bool open = what->security == HAKIOS_STA_OPEN, any_bssid = true;
+ 	uint64_t t0 = mach_absolute_time(), ns = 0;
+@@ -1750,7 +2809,11 @@ hw_service(__unused void *arg, __unused wait_result_t wr)
+ 				}
+ 			}
+ 		}
+-		bool moving = hw_rx_frames + hw_tx_next != before || hw_txq_out != hw_txq_in;
++		if (__atomic_exchange_n(&awdl_cnt_req, 0, __ATOMIC_ACQ_REL)) {
++			awdl_dump_hw_counters_locked();
++		}
++		bool awdl_busy = awdl_tick_locked();
++		bool moving = hw_rx_frames + hw_tx_next != before || hw_txq_out != hw_txq_in || awdl_busy || (awdl.active && awdl.last_peer_rx_us != 0 && (awdl_now_us() - awdl.last_peer_rx_us) < 60000ull);
+ 		bool settled = hw_phase == HAKIOS_STA_JOINED || hw_phase == HAKIOS_STA_IDLE || hw_phase == HAKIOS_STA_OFF;
+ 		quiet = moving ? 0 : quiet + 1;
+ 		bool screen_off = false;
+@@ -1793,6 +2856,11 @@ hw_service(__unused void *arg, __unused wait_result_t wr)
+ 			ps_deep = false;
+ 		}
+ 		lck_mtx_unlock(&hw_lock);
++		awdl_deliver_rx_unlocked();
++		if (awdl_direct_notify_lost) {
++			awdl_direct_notify_lost = false;
++			lost = true;
++		}
+ 		if (lost) {
+ 			hakios_sta_lost(ECONNRESET);
+ 		}
+@@ -1873,6 +2941,7 @@ hw_station_start(void)
+ 	hw_heard = kalloc_data(HW_HEARD_MOST * sizeof(*hw_heard), Z_WAITOK | Z_ZERO);
+ 	hw_txq = kalloc_data(HW_TXQ * sizeof(*hw_txq), Z_WAITOK | Z_ZERO);
+ 	printf("HEROLTE WIFI: event_msgs %d/%d\n", err, mask_err);
++	awdl_install_raw8_hook();
+ 	if (hw_heard == NULL || hw_txq == NULL || !hw_crypto_check()) {
+ 		printf("HEROLTE WIFI: no memory or no crypto: no station\n");
+ 		return;
+diff --git a/bsd/dev/herolte_gl.c b/bsd/dev/herolte_gl.c
+index 61cfa39..b5026a7 100644
+--- a/bsd/dev/herolte_gl.c
++++ b/bsd/dev/herolte_gl.c
+@@ -1434,6 +1434,20 @@ nbt_command(const uint8_t *p, size_t len, uint8_t *rx, size_t *rx_len, size_t rx
+ 	if ((op >> 10) == 0x3f) {
+ 		nbt_vsc_sub[op & 0x3ff] = len > 4 ? p[4] : 0;
+ 	}
++	/* (0407) Clamp LE_Set_Event_Mask (0x2001) to BT 4.2 bits (0x000003ff): BCM4359 rejects BT 5.0 bits and drops le02. */
++	if (op == 0x2001 && len == 12) {
++		uint8_t m[12];
++		memcpy(m, p, 12);
++		m[4] |= 0x02u;
++		m[5] &= 0x03u;
++		m[6] = m[7] = m[8] = m[9] = m[10] = m[11] = 0;
++		if (notefe_uart_write_drain(nbt_uart, m, 12, rx, rx_len, rx_cap)) {
++			nbt_to_chip += 12;
++		} else {
++			nbt_lost += 12;
++		}
++		return;
++	}
+ 	if (notefe_uart_write_drain(nbt_uart, p, (unsigned)len, rx, rx_len, rx_cap)) {
+ 		nbt_to_chip += len;
+ 	} else {
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index da27d8f..ab51239 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -290,12 +290,21 @@ static uint64_t sweet_sandbox_seen;
+ static int
+ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ {
++	char sb_name[32];
++	proc_name(proc_pid(p), sb_name, sizeof(sb_name));
+ 	if (call >= 0 && call < 64 && !(sweet_sandbox_seen & (1ULL << call))) {
+ 		sweet_sandbox_seen |= 1ULL << call;
+-		char name[32];
+-		proc_name(proc_pid(p), name, sizeof(name));
+-		printf("SWEET Sandbox: %s op %d\n", name, call);
++		printf("SWEET Sandbox: %s op %d\n", sb_name, call);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	if (strcmp(sb_name, "wifip2pd") == 0 && call == 2) {
++		uint64_t a[4] = { 0 };
++		if (arg && copyin(arg, a, sizeof(a)) == 0 && a[2] == 0) {
++			/* sandbox_check(getpid(), NULL, SANDBOX_FILTER_NONE): return EPERM so wifip2pd runs */
++			return EPERM;
++		}
++	}
++#endif
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+ 	/*
+ 	 * Note FE 0410: sandbox extensions. tccd grants kTCCServicePhotos to assetsd by entitlement, then must issue the
