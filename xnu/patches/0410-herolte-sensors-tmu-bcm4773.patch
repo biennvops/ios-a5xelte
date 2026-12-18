@@ -1,0 +1,2135 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index b7047c1..63c499f 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -110,6 +110,7 @@ bsd/dev/herolte_ufs.c			standard
+ bsd/dev/herolte_touch.c			standard
+ bsd/dev/herolte_battery.c		standard
+ bsd/dev/herolte_gpu.c			standard
++bsd/dev/herolte_sensors.c		standard
+ bsd/dev/herolte_drop.c			standard
+ bsd/dev/herolte_wifi.c			standard
+ bsd/dev/sweet_sta.c			standard
+diff --git a/bsd/dev/herolte_sensors.c b/bsd/dev/herolte_sensors.c
+new file mode 100644
+index 0000000..26b78d9
+--- /dev/null
++++ b/bsd/dev/herolte_sensors.c
+@@ -0,0 +1,1413 @@
++/*
++ * HEROLTE (Galaxy S7 / S7 Edge, Exynos 8890): TMU Thermal + BCM4774/BCM4773
++ * SSP Sensor Hub driver on SPI1 (0x14d30000).
++ *
++ * 1. Exynos 8890 TMU (0x10060000, 0x10064000, 0x10068000, 0x1006C000) read-only
++ *    9-bit fused die temperature readers + MAX77854 battery temp (herolte_fg_temp_dc),
++ *    exported on-demand to SweetHIDSensors.cpp for iOS thermalmonitord.
++ *    Zero background polling threads for thermal sensors -> zero Apollo C2 impact.
++ *
++ * 2. Exynos 8890 SPI1 (0x14d30000, Mode 3, CMU_PERIC1 0x14c80000) + BCM4774
++ *    ("ssp,BCM4773") GPIO handshake (GPE6-4 MCU_REQ, GPG0-2 MCU_RESP,
++ *    GPA3-4 HOST_REQ, GPA3-1 BATCH_WAKE, GPB1-1 GPS_PWR_EN, GPE2-5 CS) +
++ *    Broadcom SSI framing (0x00 write, 0x20 read) + BBD transport (0xB0 SOP/EOP/ESC,
++ *    CRC-8 poly 0x4D nibble-swapped, RPC 0x21) + Samsung SSP dataframe parser
++ *    (accel/gyro/mag/baro/ALS/prox) -> SweetHIDSensors IOHIDEventService nubs.
++ *
++ * 3. /dev/herolte-ssp character device for userspace firmware staging/PassThru
++ *    and diagnostics, plus kern.herolte_tmu / kern.herolte_sensors_* sysctls.
++ *
++ * Power gating: watches herolte_screen_off_at; parks worker thread and releases
++ * MCU_REQ on screen-off so 0389-0397 Apollo C2 residency (>90%) is preserved.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/ioctl.h>
++#include <sys/uio.h>
++#include <sys/sysctl.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <kern/kalloc.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <libkern/libkern.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void delay(int usec);
++extern uint64_t mach_absolute_time(void);
++
++extern volatile uint64_t herolte_screen_off_at; /* herolte_gpu.c */
++extern volatile int herolte_fg_temp_dc;         /* herolte_battery.c: tenths of deg C, -10000 if unread */
++
++/* C -> IOKit SweetHIDSensors.cpp push callbacks */
++extern void sweet_hid_accel(int32_t fx, int32_t fy, int32_t fz);
++extern void sweet_hid_gyro(int32_t fx, int32_t fy, int32_t fz);
++extern void sweet_hid_compass(int32_t fx, int32_t fy, int32_t fz);
++extern void sweet_hid_als(uint32_t lux, uint32_t c, uint32_t r, uint32_t g, uint32_t b);
++extern void sweet_hid_prox(int near, uint32_t raw);
++extern void sweet_hid_baro(int32_t pressure_fixed_kpa);
++
++/* ---- MMIO helpers ---- */
++static inline uint32_t
++hs_rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++hs_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++hs_msleep(uint32_t ms)
++{
++	uint64_t dl;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &dl);
++	assert_wait_deadline((event_t)hs_msleep, THREAD_UNINT, dl);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* ============================================================================
++ * Part 1: Exynos 8890 TMU Thermal Sensors (on-demand read-only MMIO)
++ * ============================================================================ */
++
++static const uint32_t hs_tmu_pa[4] = {
++	0x10060000u,    /* TMU0: Big (Mongoose) */
++	0x10064000u,    /* TMU1: Little (Apollo) */
++	0x10068000u,    /* TMU2: GPU (Mali-T880) */
++	0x1006c000u,    /* TMU3: ISP */
++};
++
++static vm_offset_t hs_tmu_va[4];
++static int hs_tmu_e25[4];
++static int hs_tmu_e85[4];
++static uint32_t hs_tmu_valid_mask;
++static int hs_tmu_last_mc[4] = { 35000, 35000, 35000, 35000 };
++
++static void
++hs_tmu_init(void)
++{
++	uint32_t tmu_on = 1;
++	PE_parse_boot_argn("herotmu", &tmu_on, sizeof(tmu_on));
++	if (!tmu_on) {
++		return;
++	}
++	for (unsigned i = 0; i < 4; i++) {
++		hs_tmu_va[i] = ml_io_map(hs_tmu_pa[i], 0x1000);
++		if (!hs_tmu_va[i]) {
++			continue;
++		}
++		uint32_t trim = hs_rd(hs_tmu_va[i], 0x0);
++		int e25 = (int)(trim & 0x1ffu);
++		int e85 = (int)((trim >> 9) & 0xffu);
++		hs_tmu_e25[i] = e25;
++		hs_tmu_e85[i] = e85;
++		if (e25 > 0 && e85 > e25 + 20) {
++			hs_tmu_valid_mask |= (1u << i);
++		}
++	}
++	printf("HEROLTE SENSORS: TMU mask=%#x (e25=%d/%d/%d/%d e85=%d/%d/%d/%d)\n",
++	    hs_tmu_valid_mask,
++	    hs_tmu_e25[0], hs_tmu_e25[1], hs_tmu_e25[2], hs_tmu_e25[3],
++	    hs_tmu_e85[0], hs_tmu_e85[1], hs_tmu_e85[2], hs_tmu_e85[3]);
++}
++
++static int
++hs_tmu_read_mc(unsigned idx)
++{
++	if (idx >= 4 || !(hs_tmu_valid_mask & (1u << idx)) || !hs_tmu_va[idx]) {
++		return hs_tmu_last_mc[idx < 4 ? idx : 0];
++	}
++	int code = (int)(hs_rd(hs_tmu_va[idx], 0x40) & 0x1ffu);
++	int denom = hs_tmu_e85[idx] - hs_tmu_e25[idx];
++	if (denom <= 0) {
++		return hs_tmu_last_mc[idx];
++	}
++	int mc = (code - hs_tmu_e25[idx]) * 60000 / denom + 25000;
++	if (mc > 0 && mc < 160000) {
++		hs_tmu_last_mc[idx] = mc;
++	}
++	return hs_tmu_last_mc[idx];
++}
++
++static int
++hs_batt_read_mc(void)
++{
++	int dc = herolte_fg_temp_dc;
++	if (dc > -400 && dc < 1000) {
++		return dc * 100;
++	}
++	/* Fallback before first fuel-gauge sample: Apollo TMU - 8 C */
++	int t = hs_tmu_read_mc(1) - 8000;
++	return t > 20000 ? t : 25000;
++}
++
++/*
++ * Exported to SweetHIDSensors.cpp:
++ * Returns 16.16 signed IOFixed degrees Celsius for logical thermal sensor index.
++ *   0: TG0B (Battery)
++ *   1..3:  TMU0 (Big)    - Sensor0 / Avg / Max
++ *   4..6:  TMU1 (Little) - Sensor1 / Avg / Max
++ *   7..9:  TMU2 (GPU)    - Sensor2 / Avg / Max
++ *   10..12: TMU3 (ISP)   - Sensor3 / Avg / Max
++ *   13..16: PMU tdev1..4 (board proxy: TMU1/0/2/3 - 4 C)
++ *   17: PMU tdev5 (Battery)
++ *   18: PMU tcal  (Battery)
++ *   19: PMU tjunc (Max of 4 TMUs)
++ */
++int
++herolte_sensors_read_temp_fixed(int sensor_idx, int32_t *out_fixed)
++{
++	int mc = 30000;
++
++	if (!out_fixed) {
++		return -1;
++	}
++	switch (sensor_idx) {
++	case 0:
++	case 17:
++	case 18:
++		mc = hs_batt_read_mc();
++		break;
++	case 1:
++	case 2:
++	case 3:
++		mc = hs_tmu_read_mc(0);
++		break;
++	case 4:
++	case 5:
++	case 6:
++		mc = hs_tmu_read_mc(1);
++		break;
++	case 7:
++	case 8:
++	case 9:
++		mc = hs_tmu_read_mc(2);
++		break;
++	case 10:
++	case 11:
++	case 12:
++		mc = hs_tmu_read_mc(3);
++		break;
++	case 13:
++		mc = hs_tmu_read_mc(1) - 4000;
++		break;
++	case 14:
++		mc = hs_tmu_read_mc(0) - 4000;
++		break;
++	case 15:
++		mc = hs_tmu_read_mc(2) - 4000;
++		break;
++	case 16:
++		mc = hs_tmu_read_mc(3) - 4000;
++		break;
++	case 19: {
++		int t0 = hs_tmu_read_mc(0), t1 = hs_tmu_read_mc(1);
++		int t2 = hs_tmu_read_mc(2), t3 = hs_tmu_read_mc(3);
++		mc = t0;
++		if (t1 > mc) mc = t1;
++		if (t2 > mc) mc = t2;
++		if (t3 > mc) mc = t3;
++		break;
++	}
++	default:
++		return -1;
++	}
++	*out_fixed = (int32_t)(((int64_t)mc * 65536LL) / 1000LL);
++	return 0;
++}
++
++/* ============================================================================
++ * Part 2: Exynos 8890 SPI1 (0x14d30000) + BCM4774 GPIO & SSI Transport
++ * ============================================================================ */
++
++#define HS_SPI1_PA      0x14d30000u     /* Exynos 8890 SPI1 (BCM4773/4774) */
++#define HS_CMU_PERIC1   0x14c80000u     /* PCLK_SPI1: +0x800 bit 18, SCLK_SPI1: +0x848 bit 0, MUX: +0x20c bit 12 */
++#define HS_PINS_PERIC1  0x14cc0000u     /* GPE6 +0x40, GPE2 +0xa0, GPG0 +0x140 */
++#define HS_PINS_ALIVE   0x10580000u     /* GPA3 +0x60 */
++#define HS_PINS_PERIC0  0x136d0000u     /* GPB1 +0xa0 */
++
++#define HS_GPE6_OFF     0x40u           /* pin 4: ssp-mcu-req (out, idle low) */
++#define HS_GPE2_OFF     0xa0u           /* pin 4: SCK, pin 5: CS (out hi), pin 6: MISO, pin 7: MOSI */
++#define HS_GPG0_OFF     0x140u          /* pin 2: ssp-mcu-resp (in) */
++#define HS_GPA3_OFF     0x60u           /* pin 4: ssp-host-req (in), pin 1: ssp-batch-wake-irq (in) */
++#define HS_GPB1_OFF     0xa0u           /* pin 1: GPS_PWR_EN (out) */
++
++/* Exynos S3C64XX SPI registers */
++#define SPI_CH_CFG      0x00u
++#define SPI_CLK_CFG     0x04u
++#define SPI_MODE_CFG    0x08u
++#define SPI_CS_REG      0x0cu
++#define SPI_INT_EN      0x10u
++#define SPI_STATUS      0x14u
++#define SPI_TX_DATA     0x18u
++#define SPI_RX_DATA     0x1cu
++#define SPI_PACKET_CNT  0x20u
++#define SPI_PENDING_CLR 0x24u
++#define SPI_SWAP_CFG    0x28u
++#define SPI_FB_CLK      0x2cu
++
++/* CH_CFG bits verified from boot-stock.img spi-s3c64xx */
++#define SPI_CH_TX_ON    (1u << 0)
++#define SPI_CH_RX_ON    (1u << 1)
++#define SPI_CH_CPHA_B   (1u << 2)
++#define SPI_CH_CPOL_L   (1u << 3)
++#define SPI_CH_SW_RST   (1u << 5)
++
++/* Broadcom SSI framing bytes verified from boot-stock.img bcm_gps_spi */
++#define SSI_WRITE_CMD   0x00u
++#define SSI_READ_CMD    0x20u
++
++/* BBD transport escape codes verified from boot-stock.img BbdTransportLayer */
++#define BBD_ESC         0xb0u
++#define BBD_SOP         0x00u
++#define BBD_EOP         0x01u
++#define BBD_ESC_ESC     0x03u
++#define BBD_ESC_XON     0x04u
++#define BBD_ESC_XOFF    0x05u
++#define BBD_XON         0x11u
++#define BBD_XOFF        0x13u
++
++#define BBD_RPC_SSP     0x21u
++
++/* Samsung SSP command & sensor IDs verified from boot-stock.img */
++#define SSP_CMD_GET_CHIPID              0x0fu
++#define SSP_CMD_BYPASS_SENSOR_ADD       0xa1u
++#define SSP_CMD_BYPASS_SENSOR_REMOVE    0xa2u
++#define SSP_CMD_CHANGE_DELAY            0xa3u
++#define SSP_CMD_AP_STATUS_RESUME        0xd1u
++#define SSP_CMD_AP_STATUS_SUSPEND       0xd2u
++#define SSP_CMD_GET_FW_REV              0xf0u
++#define SSP_CMD_GET_SCANNING_INFO       0x74u
++
++#define SSP_SENSOR_ACCEL        0
++#define SSP_SENSOR_MAG          1
++#define SSP_SENSOR_GYRO         4
++#define SSP_SENSOR_BARO         7
++#define SSP_SENSOR_LIGHT        8
++#define SSP_SENSOR_PROX         11
++
++/* Modes for /dev/herolte-ssp and worker thread */
++#define HS_MODE_IDLE            0
++#define HS_MODE_PASSTHRU        1
++#define HS_MODE_BBD_SSP         2
++
++/* Exact CRC-8 table (poly 0x4D) extracted from boot-stock.img @ 0xcb17b8 */
++static const uint8_t hs_bbd_crc8_table[256] = {
++	0x00, 0x4d, 0x9a, 0xd7, 0x79, 0x34, 0xe3, 0xae, 0xf2, 0xbf, 0x68, 0x25, 0x8b, 0xc6, 0x11, 0x5c,
++	0xa9, 0xe4, 0x33, 0x7e, 0xd0, 0x9d, 0x4a, 0x07, 0x5b, 0x16, 0xc1, 0x8c, 0x22, 0x6f, 0xb8, 0xf5,
++	0x1f, 0x52, 0x85, 0xc8, 0x66, 0x2b, 0xfc, 0xb1, 0xed, 0xa0, 0x77, 0x3a, 0x94, 0xd9, 0x0e, 0x43,
++	0xb6, 0xfb, 0x2c, 0x61, 0xcf, 0x82, 0x55, 0x18, 0x44, 0x09, 0xde, 0x93, 0x3d, 0x70, 0xa7, 0xea,
++	0x3e, 0x73, 0xa4, 0xe9, 0x47, 0x0a, 0xdd, 0x90, 0xcc, 0x81, 0x56, 0x1b, 0xb5, 0xf8, 0x2f, 0x62,
++	0x97, 0xda, 0x0d, 0x40, 0xee, 0xa3, 0x74, 0x39, 0x65, 0x28, 0xff, 0xb2, 0x1c, 0x51, 0x86, 0xcb,
++	0x21, 0x6c, 0xbb, 0xf6, 0x58, 0x15, 0xc2, 0x8f, 0xd3, 0x9e, 0x49, 0x04, 0xaa, 0xe7, 0x30, 0x7d,
++	0x88, 0xc5, 0x12, 0x5f, 0xf1, 0xbc, 0x6b, 0x26, 0x7a, 0x37, 0xe0, 0xad, 0x03, 0x4e, 0x99, 0xd4,
++	0x7c, 0x31, 0xe6, 0xab, 0x05, 0x48, 0x9f, 0xd2, 0x8e, 0xc3, 0x14, 0x59, 0xf7, 0xba, 0x6d, 0x20,
++	0xd5, 0x98, 0x4f, 0x02, 0xac, 0xe1, 0x36, 0x7b, 0x27, 0x6a, 0xbd, 0xf0, 0x5e, 0x13, 0xc4, 0x89,
++	0x63, 0x2e, 0xf9, 0xb4, 0x1a, 0x57, 0x80, 0xcd, 0x91, 0xdc, 0x0b, 0x46, 0xe8, 0xa5, 0x72, 0x3f,
++	0xca, 0x87, 0x50, 0x1d, 0xb3, 0xfe, 0x29, 0x64, 0x38, 0x75, 0xa2, 0xef, 0x41, 0x0c, 0xdb, 0x96,
++	0x42, 0x0f, 0xd8, 0x95, 0x3b, 0x76, 0xa1, 0xec, 0xb0, 0xfd, 0x2a, 0x67, 0xc9, 0x84, 0x53, 0x1e,
++	0xeb, 0xa6, 0x71, 0x3c, 0x92, 0xdf, 0x08, 0x45, 0x19, 0x54, 0x83, 0xce, 0x60, 0x2d, 0xfa, 0xb7,
++	0x5d, 0x10, 0xc7, 0x8a, 0x24, 0x69, 0xbe, 0xf3, 0xaf, 0xe2, 0x35, 0x78, 0xd6, 0x9b, 0x4c, 0x01,
++	0xf4, 0xb9, 0x6e, 0x23, 0x8d, 0xc0, 0x17, 0x5a, 0x06, 0x4b, 0x9c, 0xd1, 0x7f, 0x32, 0xe5, 0xa8,
++};
++
++static lck_grp_t *hs_lck_grp;
++static lck_mtx_t hs_mtx;
++static bool hs_mtx_ready;
++
++static vm_offset_t hs_spi1;
++static vm_offset_t hs_cmu;
++static vm_offset_t hs_peric1;
++static vm_offset_t hs_alive;
++static vm_offset_t hs_peric0;
++static bool hs_hw_ready;
++
++static volatile int hs_mode = HS_MODE_IDLE;
++static volatile int hs_enable = 1;
++static volatile uint32_t hs_client_mask; /* bits: 0=accel, 1=gyro, 2=als, 3=prox, 4=compass, 5=baro */
++static bool hs_suspended;
++
++/* Stats & last decoded readings (all protected by hs_mtx or atomic reads) */
++static uint32_t hs_ssi_tx_cnt, hs_ssi_rx_cnt, hs_ssi_err_cnt, hs_mcu_wake_to;
++static uint32_t hs_bbd_pkt_cnt, hs_bbd_crc_err, hs_ssp_pkt_cnt, hs_ssp_chipid;
++static int16_t hs_last_acc[3], hs_last_gyro[3], hs_last_mag[3];
++static int32_t hs_last_baro_pa;
++static uint32_t hs_last_lux;
++static uint16_t hs_last_prox_raw;
++static uint8_t hs_last_prox_det;
++
++/* BBD RX reassembly state */
++static int hs_bbd_state;
++static uint8_t hs_bbd_rxbuf[2064];
++static uint32_t hs_bbd_rxlen;
++static uint8_t hs_bbd_tx_seq;
++static uint8_t hs_bbd_rel_seq;
++
++/* PassThru RX ring buffer (for /dev/herolte-ssp read()) */
++#define HS_PT_RING_SZ 4096u
++static uint8_t hs_pt_ring[HS_PT_RING_SZ];
++static uint32_t hs_pt_head, hs_pt_tail;
++
++/* ---- GPIO accessors ---- */
++static inline int
++hs_gpio_get(vm_offset_t base, uint32_t bank_off, unsigned pin)
++{
++	return (hs_rd(base, bank_off + 4u) >> pin) & 1u;
++}
++
++static inline void
++hs_gpio_set(vm_offset_t base, uint32_t bank_off, unsigned pin, int val)
++{
++	uint32_t dat = hs_rd(base, bank_off + 4u);
++	if (val) {
++		dat |= (1u << pin);
++	} else {
++		dat &= ~(1u << pin);
++	}
++	hs_wr(base, bank_off + 4u, dat);
++}
++
++static inline void
++hs_gpio_cfg(vm_offset_t base, uint32_t bank_off, unsigned pin, uint32_t func, uint32_t pud)
++{
++	uint32_t con = hs_rd(base, bank_off);
++	con = (con & ~(0xfu << (pin * 4u))) | ((func & 0xfu) << (pin * 4u));
++	hs_wr(base, bank_off, con);
++	uint32_t p = hs_rd(base, bank_off + 8u);
++	p = (p & ~(0x3u << (pin * 2u))) | ((pud & 0x3u) << (pin * 2u));
++	hs_wr(base, bank_off + 8u, p);
++}
++
++static inline int hs_host_req(void)   { return hs_alive  ? hs_gpio_get(hs_alive,  HS_GPA3_OFF, 4) : 0; }
++static inline int hs_batch_wake(void) { return hs_alive  ? hs_gpio_get(hs_alive,  HS_GPA3_OFF, 1) : 0; }
++static inline int hs_mcu_resp(void)   { return hs_peric1 ? hs_gpio_get(hs_peric1, HS_GPG0_OFF, 2) : 0; }
++static inline int hs_mcu_req_rd(void) { return hs_peric1 ? hs_gpio_get(hs_peric1, HS_GPE6_OFF, 4) : 0; }
++static inline int hs_gps_pwr_rd(void) { return hs_peric0 ? hs_gpio_get(hs_peric0, HS_GPB1_OFF, 1) : 0; }
++
++static inline void hs_mcu_req(int v)  { if (hs_peric1) hs_gpio_set(hs_peric1, HS_GPE6_OFF, 4, v); }
++static inline void hs_gps_pwr(int v)  { if (hs_peric0) hs_gpio_set(hs_peric0, HS_GPB1_OFF, 1, v); }
++static inline void hs_cs_set(int v)   { if (hs_peric1) hs_gpio_set(hs_peric1, HS_GPE2_OFF, 5, v); }
++
++/* ---- Exynos SPI1 hardware init & PIO full-duplex transfer ---- */
++static bool
++hs_spi1_init_hw(void)
++{
++	hs_cmu    = ml_io_map(HS_CMU_PERIC1,  0x3000);
++	hs_peric1 = ml_io_map(HS_PINS_PERIC1, 0x1000);
++	hs_alive  = ml_io_map(HS_PINS_ALIVE,  0x1000);
++	hs_peric0 = ml_io_map(HS_PINS_PERIC0, 0x1000);
++	hs_spi1   = ml_io_map(HS_SPI1_PA,     0x1000);
++	if (!hs_cmu || !hs_peric1 || !hs_alive || !hs_peric0 || !hs_spi1) {
++		printf("HEROLTE SENSORS: MMIO map failed\n");
++		return false;
++	}
++
++	/* Enable PERIC1 PCLK_SPI1 (+0x800 bit 18) and SCLK_SPI1 (+0x848 bit 0), select OSCCLK 26 MHz (+0x20c bit 12 = 0) */
++	hs_wr(hs_cmu, 0x800u, hs_rd(hs_cmu, 0x800u) | (1u << 18));
++	hs_wr(hs_cmu, 0x848u, hs_rd(hs_cmu, 0x848u) | 1u);
++	hs_wr(hs_cmu, 0x20cu, hs_rd(hs_cmu, 0x20cu) & ~(1u << 12));
++	delay(50);
++
++	/* Configure SPI1 pins on GPE2-4 (SCK), GPE2-5 (CS manual out high), GPE2-6 (MISO), GPE2-7 (MOSI).
++	 * Preserve GPE2-0..3 (SPI0 CS47L91 audio codec!). */
++	hs_cs_set(1);
++	uint32_t gpe2_con = hs_rd(hs_peric1, HS_GPE2_OFF);
++	gpe2_con = (gpe2_con & 0x0000ffffu) | 0x22120000u;
++	hs_wr(hs_peric1, HS_GPE2_OFF, gpe2_con);
++	uint32_t gpe2_pud = hs_rd(hs_peric1, HS_GPE2_OFF + 8u);
++	gpe2_pud = (gpe2_pud & 0x00ffu) | 0xd700u; /* pin4=PU(3), pin5=PU(3), pin6=PD(1), pin7=PU(3) per DTB #8 */
++	hs_wr(hs_peric1, HS_GPE2_OFF + 8u, gpe2_pud);
++
++	/* Configure BCM4774 handshake GPIOs per DTB #8 */
++	hs_mcu_req(0);
++	hs_gpio_cfg(hs_peric1, HS_GPE6_OFF, 4, 1, 0); /* MCU_REQ: output, no pull */
++	hs_gpio_cfg(hs_peric1, HS_GPG0_OFF, 2, 0, 3); /* MCU_RESP: input, pull-up */
++	hs_gpio_cfg(hs_alive,  HS_GPA3_OFF, 4, 0, 1); /* HOST_REQ: input, pull-down */
++	hs_gpio_cfg(hs_alive,  HS_GPA3_OFF, 1, 0, 1); /* BATCH_WAKE: input, pull-down */
++	hs_gpio_cfg(hs_peric0, HS_GPB1_OFF, 1, 1, 0); /* GPS_PWR_EN: output, no pull */
++
++	/* Soft-reset SPI1 and configure Mode 3 (CPOL=1, CPHA=1), 8-bit, 26 MHz / (2*(1+1)) = 6.5 MHz */
++	hs_wr(hs_spi1, SPI_CH_CFG, SPI_CH_SW_RST);
++	delay(20);
++	hs_wr(hs_spi1, SPI_CH_CFG, SPI_CH_CPOL_L | SPI_CH_CPHA_B);
++	hs_wr(hs_spi1, SPI_CLK_CFG, (1u << 8) | 1u); /* ENCLK=1, prescaler=1 -> 6.5 MHz */
++	hs_wr(hs_spi1, SPI_MODE_CFG, 0u);            /* 8-bit bus & channel, PIO */
++	hs_wr(hs_spi1, SPI_CS_REG, 0u);
++	hs_wr(hs_spi1, SPI_INT_EN, 0u);
++	hs_wr(hs_spi1, SPI_SWAP_CFG, 0u);
++	hs_wr(hs_spi1, SPI_FB_CLK, 0u);
++	hs_wr(hs_spi1, SPI_CH_CFG, SPI_CH_CPOL_L | SPI_CH_CPHA_B | SPI_CH_TX_ON | SPI_CH_RX_ON);
++
++	hs_hw_ready = true;
++	printf("HEROLTE SENSORS: SPI1 ready (ch=%#x clk=%#x st=%#x | pwr=%d host_req=%d mcu_req=%d mcu_resp=%d)\n",
++	    hs_rd(hs_spi1, SPI_CH_CFG), hs_rd(hs_spi1, SPI_CLK_CFG), hs_rd(hs_spi1, SPI_STATUS),
++	    hs_gps_pwr_rd(), hs_host_req(), hs_mcu_req_rd(), hs_mcu_resp());
++	return true;
++}
++
++static bool
++hs_spi1_xfer_locked(const uint8_t *tx, uint8_t *rx, uint32_t len)
++{
++	if (!hs_hw_ready || len == 0) {
++		return false;
++	}
++	/* Drain any stale RX FIFO bytes */
++	while (((hs_rd(hs_spi1, SPI_STATUS) >> 15) & 0x1ffu) != 0) {
++		(void)hs_rd(hs_spi1, SPI_RX_DATA);
++	}
++
++	hs_cs_set(0);
++	delay(2);
++
++	bool ok = true;
++	for (uint32_t i = 0; i < len; i++) {
++		/* Wait for TX FIFO room (< 60 bytes in 64-byte FIFO) */
++		unsigned t = 0;
++		while ((((hs_rd(hs_spi1, SPI_STATUS) >> 6) & 0x1ffu) >= 60u) && t < 20000u) {
++			delay(1);
++			t++;
++		}
++		if (t >= 20000u) {
++			ok = false;
++			break;
++		}
++		hs_wr(hs_spi1, SPI_TX_DATA, tx ? tx[i] : 0u);
++
++		t = 0;
++		while ((((hs_rd(hs_spi1, SPI_STATUS) >> 15) & 0x1ffu) == 0u) && t < 20000u) {
++			delay(1);
++			t++;
++		}
++		if (t >= 20000u) {
++			ok = false;
++			break;
++		}
++		uint8_t b = (uint8_t)hs_rd(hs_spi1, SPI_RX_DATA);
++		if (rx) {
++			rx[i] = b;
++		}
++	}
++
++	delay(2);
++	hs_cs_set(1);
++	delay(2);
++	return ok;
++}
++
++/* MCU_REQ / MCU_RESP handshake matching boot-stock.img bcm_rxtx_work_func */
++static bool
++hs_mcu_wake_locked(void)
++{
++	hs_mcu_req(1);
++	for (unsigned retry = 0; retry < 3; retry++) {
++		for (unsigned i = 0; i < 20; i++) {
++			if (hs_mcu_resp()) {
++				return true;
++			}
++			delay(500);
++		}
++		hs_mcu_req(0);
++		delay(500);
++		hs_mcu_req(1);
++		delay(500);
++		if (hs_mcu_resp()) {
++			return true;
++		}
++	}
++	hs_mcu_req(0);
++	hs_mcu_wake_to++;
++	return false;
++}
++
++static int
++hs_ssi_write_locked(const uint8_t *buf, uint32_t len, bool require_wake)
++{
++	uint8_t tx[256];
++	uint8_t rx[256];
++	uint32_t off = 0;
++
++	if (!hs_hw_ready || !buf || len == 0) {
++		return -1;
++	}
++	if (require_wake && !hs_mcu_wake_locked()) {
++		return -2;
++	}
++	while (off < len) {
++		uint32_t chunk = len - off;
++		if (chunk > 254u) {
++			chunk = 254u;
++		}
++		tx[0] = SSI_WRITE_CMD;
++		bcopy(buf + off, tx + 1, chunk);
++		if (!hs_spi1_xfer_locked(tx, rx, chunk + 1u)) {
++			if (require_wake) {
++				hs_mcu_req(0);
++			}
++			hs_ssi_err_cnt++;
++			return -3;
++		}
++		hs_ssi_tx_cnt++;
++		off += chunk;
++	}
++	if (require_wake) {
++		hs_mcu_req(0);
++	}
++	return (int)off;
++}
++
++static int
++hs_ssi_read_locked(uint8_t *out, uint32_t maxlen, bool require_wake)
++{
++	uint8_t tx[258];
++	uint8_t rx[258];
++
++	if (!hs_hw_ready || !out || maxlen == 0) {
++		return -1;
++	}
++	if (require_wake && !hs_mcu_wake_locked()) {
++		return -2;
++	}
++
++	/* Phase 1: 2-byte read header { 0x20, 0x00 } -> { status, avail_len } */
++	tx[0] = SSI_READ_CMD;
++	tx[1] = 0x00;
++	rx[0] = rx[1] = 0;
++	if (!hs_spi1_xfer_locked(tx, rx, 2u)) {
++		if (require_wake) hs_mcu_req(0);
++		hs_ssi_err_cnt++;
++		return -3;
++	}
++	if (rx[0] != 0x00) {
++		if (require_wake) hs_mcu_req(0);
++		hs_ssi_err_cnt++;
++		return -4;
++	}
++	uint32_t want = rx[1];
++	if (want == 0u || want == 0xffu) {
++		want = 254u;
++	}
++	if (want > maxlen) {
++		want = maxlen;
++	}
++	if (want > 254u) {
++		want = 254u;
++	}
++
++	/* Phase 2: read (want + 2) bytes */
++	bzero(tx, want + 2u);
++	tx[0] = SSI_READ_CMD;
++	if (!hs_spi1_xfer_locked(tx, rx, want + 2u)) {
++		if (require_wake) hs_mcu_req(0);
++		hs_ssi_err_cnt++;
++		return -5;
++	}
++	if (require_wake) {
++		hs_mcu_req(0);
++	}
++	if (rx[0] != 0x00) {
++		hs_ssi_err_cnt++;
++		return -6;
++	}
++	uint32_t got = rx[1];
++	if (got > want) {
++		got = want;
++	}
++	if (got > 0) {
++		bcopy(rx + 2, out, got);
++		hs_ssi_rx_cnt++;
++	}
++	return (int)got;
++}
++
++/* ============================================================================
++ * Part 3: BBD Transport Layer + Samsung SSP Sensor Protocol Parser
++ * ============================================================================ */
++
++static uint8_t
++hs_bbd_crc8(const uint8_t *buf, uint32_t len)
++{
++	uint8_t crc = 0;
++	for (uint32_t i = 0; i < len; i++) {
++		crc = hs_bbd_crc8_table[crc ^ buf[i]];
++	}
++	return (uint8_t)((crc >> 4) | ((crc & 0x0fu) << 4));
++}
++
++/* Convert raw K6DS3TR accel counts (16-bit signed, +/-4g -> 8192 LSB/g on Samsung SSP)
++ * with DTB #8 ssp-acc-position=7 rotation into 16.16 IOFixed G units. */
++static void
++hs_dispatch_accel_raw(int16_t rx, int16_t ry, int16_t rz)
++{
++	/* ssp-acc-position = 7 (bottom side, 270 deg): map into iOS portrait frame (+X right, +Y up, +Z out) */
++	int32_t x = -ry;
++	int32_t y =  rx;
++	int32_t z = -rz;
++
++	hs_last_acc[0] = rx;
++	hs_last_acc[1] = ry;
++	hs_last_acc[2] = rz;
++
++	/* 8192 LSB = 1.0 G -> 1.0 in 16.16 fixed = 65536 -> multiply by 8 */
++	sweet_hid_accel(x * 8, y * 8, z * 8);
++}
++
++static void
++hs_dispatch_gyro_raw(int16_t gx, int16_t gy, int16_t gz)
++{
++	hs_last_gyro[0] = gx;
++	hs_last_gyro[1] = gy;
++	hs_last_gyro[2] = gz;
++
++	/* 16.4 LSB/(deg/s) for +/-2000 dps -> fixed = raw * 65536 / 16.4 ~= raw * 3996 */
++	int32_t fx = (int32_t)((int64_t)(-gy) * 3996LL);
++	int32_t fy = (int32_t)((int64_t)( gx) * 3996LL);
++	int32_t fz = (int32_t)((int64_t)(-gz) * 3996LL);
++	sweet_hid_gyro(fx, fy, fz);
++}
++
++static void
++hs_dispatch_mag_raw(int16_t mx, int16_t my, int16_t mz)
++{
++	hs_last_mag[0] = mx;
++	hs_last_mag[1] = my;
++	hs_last_mag[2] = mz;
++
++	/* YAS537: 1/1000 uT or 1/16 uT -> scale conservatively to 16.16 fixed uT */
++	sweet_hid_compass((int32_t)mx << 12, (int32_t)my << 12, (int32_t)mz << 12);
++}
++
++static void
++hs_ssp_parse_dataframe(const uint8_t *df, uint32_t len)
++{
++	uint32_t idx = 0;
++
++	if (len == 0) {
++		return;
++	}
++	hs_ssp_pkt_cnt++;
++
++	/* Single-byte chip ID response check */
++	if (len == 1 && df[0] == 0x55) {
++		hs_ssp_chipid = 0x55;
++		return;
++	}
++
++	/* Samsung SSP library/bypass dataframe: [sensor_type, payload..., 4-byte delta_ts] */
++	while (idx < len) {
++		uint8_t stype = df[idx++];
++		switch (stype) {
++		case SSP_SENSOR_ACCEL: {
++			if (idx + 6u > len) return;
++			int16_t x = (int16_t)(df[idx] | ((uint16_t)df[idx + 1] << 8));
++			int16_t y = (int16_t)(df[idx + 2] | ((uint16_t)df[idx + 3] << 8));
++			int16_t z = (int16_t)(df[idx + 4] | ((uint16_t)df[idx + 5] << 8));
++			idx += 6u;
++			if (idx + 4u <= len) idx += 4u; /* timestamp */
++			hs_dispatch_accel_raw(x, y, z);
++			break;
++		}
++		case SSP_SENSOR_GYRO: {
++			if (idx + 6u > len) return;
++			int16_t x = (int16_t)(df[idx] | ((uint16_t)df[idx + 1] << 8));
++			int16_t y = (int16_t)(df[idx + 2] | ((uint16_t)df[idx + 3] << 8));
++			int16_t z = (int16_t)(df[idx + 4] | ((uint16_t)df[idx + 5] << 8));
++			idx += 6u;
++			if (idx + 4u <= len) idx += 4u;
++			hs_dispatch_gyro_raw(x, y, z);
++			break;
++		}
++		case SSP_SENSOR_MAG: {
++			if (idx + 7u > len) return;
++			int16_t x = (int16_t)(df[idx] | ((uint16_t)df[idx + 1] << 8));
++			int16_t y = (int16_t)(df[idx + 2] | ((uint16_t)df[idx + 3] << 8));
++			int16_t z = (int16_t)(df[idx + 4] | ((uint16_t)df[idx + 5] << 8));
++			idx += 7u; /* + accuracy byte */
++			if (idx + 4u <= len) idx += 4u;
++			hs_dispatch_mag_raw(x, y, z);
++			break;
++		}
++		case SSP_SENSOR_BARO: {
++			if (idx + 6u > len) return;
++			int32_t raw_p = (int32_t)(df[idx] | ((uint32_t)df[idx + 1] << 8) |
++			    ((uint32_t)df[idx + 2] << 16) | ((uint32_t)df[idx + 3] << 24));
++			idx += 6u; /* 4-byte pressure + 2-byte temp */
++			if (idx + 4u <= len) idx += 4u;
++			hs_last_baro_pa = raw_p;
++			/* LPS25H: 4096 LSB/hPa = 40960 LSB/kPa -> 16.16 fixed kPa */
++			int32_t kpa_fixed = (int32_t)(((int64_t)raw_p * 65536LL) / 40960LL);
++			sweet_hid_baro(kpa_fixed);
++			break;
++		}
++		case SSP_SENSOR_LIGHT: {
++			/* TMD4904: r(u16), g(u16), b(u16), c(u16), atime(u8), again(u8) = 10 bytes */
++			if (idx + 10u > len) return;
++			uint16_t r = (uint16_t)(df[idx] | ((uint16_t)df[idx + 1] << 8));
++			uint16_t g = (uint16_t)(df[idx + 2] | ((uint16_t)df[idx + 3] << 8));
++			uint16_t b = (uint16_t)(df[idx + 4] | ((uint16_t)df[idx + 5] << 8));
++			uint16_t c = (uint16_t)(df[idx + 6] | ((uint16_t)df[idx + 7] << 8));
++			idx += 10u;
++			if (idx + 4u <= len) idx += 4u;
++			uint32_t lux = (uint32_t)c;
++			hs_last_lux = lux;
++			sweet_hid_als(lux, c, r, g, b);
++			break;
++		}
++		case SSP_SENSOR_PROX: {
++			if (idx + 3u > len) return;
++			uint8_t det = df[idx];
++			uint16_t raw = (uint16_t)(df[idx + 1] | ((uint16_t)df[idx + 2] << 8));
++			idx += 3u;
++			if (idx + 4u <= len) idx += 4u;
++			hs_last_prox_det = det;
++			hs_last_prox_raw = raw;
++			sweet_hid_prox(det ? 1 : 0, raw);
++			break;
++		}
++		default:
++			return;
++		}
++	}
++}
++
++static void
++hs_bbd_process_packet(const uint8_t *pkt, uint32_t len)
++{
++	if (len < 4u) {
++		return;
++	}
++	/* Verify CRC-8 over pkt[1 .. len-2] matching boot-stock.img @ 0x90ce04 */
++	uint8_t calc = hs_bbd_crc8(pkt + 1, len - 2u);
++	if (calc != pkt[len - 1u]) {
++		hs_bbd_crc_err++;
++		return;
++	}
++	hs_bbd_pkt_cnt++;
++
++	uint32_t payload_len = pkt[1];
++	uint16_t flags = pkt[2];
++	uint32_t off = 3u;
++	uint32_t rem = len - 4u; /* excluding seq(1), len(1), flags(1), crc(1) */
++
++	/* Walk flag extension bytes per boot-stock.img @ 0x90cee8..0x90cfb8 */
++	if (flags & 0x0080u) { /* extended flags byte */
++		if (rem == 0) return;
++		flags |= ((uint16_t)pkt[off++] << 8);
++		rem--;
++	}
++	/* Skip optional header fields for set flag bits */
++	if (flags & 0x0001u) { if (rem < 1) return; off++; rem--; } /* reliable seq */
++	if (flags & 0x0002u) { if (rem < 1) return; off++; rem--; } /* reliable ack */
++	if (flags & 0x0004u) { if (rem < 1) return; off++; rem--; }
++	if (flags & 0x0008u) { if (rem < 1) return; off++; rem--; }
++	if (flags & 0x0010u) { if (rem < 1) return; off++; rem--; }
++	if (flags & 0x0020u) { if (rem < 1) return; off++; rem--; }
++	if (flags & 0x0040u) {
++		if (rem < 1) return;
++		payload_len |= ((uint32_t)pkt[off++] << 8);
++		rem--;
++	}
++	if (flags & 0x0100u) { if (rem < 1) return; off++; rem--; }
++	if (flags & 0x0200u) { if (rem < 1) return; off++; rem--; }
++
++	if (payload_len > rem) {
++		payload_len = rem;
++	}
++
++	/* Demux RPC stream inside BBD payload (boot-stock.img @ 0x90d158..0x90d214) */
++	const uint8_t *p = pkt + off;
++	uint32_t left = payload_len;
++	while (left >= 2u) {
++		uint16_t rpc_id = *p++;
++		left--;
++		if (rpc_id & 0x80u) {
++			if (left == 0) break;
++			rpc_id = (uint16_t)(((rpc_id & 0x7fu) << 8) | *p++);
++			left--;
++		}
++		if (left == 0) break;
++		uint16_t rpc_len = *p++;
++		left--;
++		if (rpc_len & 0x80u) {
++			if (left == 0) break;
++			rpc_len = (uint16_t)(((rpc_len & 0x7fu) << 8) | *p++);
++			left--;
++		}
++		if (rpc_len > left) {
++			break;
++		}
++		if (rpc_id == BBD_RPC_SSP && rpc_len >= 2u) {
++			uint16_t ssp_len = (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
++			if (ssp_len <= rpc_len - 2u) {
++				hs_ssp_parse_dataframe(p + 2, ssp_len);
++			}
++		}
++		p += rpc_len;
++		left -= rpc_len;
++	}
++}
++
++static void
++hs_bbd_feed_bytes(const uint8_t *data, uint32_t len)
++{
++	for (uint32_t i = 0; i < len; i++) {
++		uint8_t b = data[i];
++		if (b == BBD_XON || b == BBD_XOFF) {
++			continue;
++		}
++		switch (hs_bbd_state) {
++		case 0: /* wait SOP ESC */
++			if (b == BBD_ESC) hs_bbd_state = 1;
++			break;
++		case 1: /* wait SOP 0x00 */
++			if (b == BBD_SOP) {
++				hs_bbd_rxlen = 0;
++				hs_bbd_state = 2;
++			} else if (b != BBD_ESC) {
++				hs_bbd_state = 0;
++			}
++			break;
++		case 2: /* in packet */
++			if (b == BBD_ESC) {
++				hs_bbd_state = 3;
++			} else if (hs_bbd_rxlen < sizeof(hs_bbd_rxbuf)) {
++				hs_bbd_rxbuf[hs_bbd_rxlen++] = b;
++			} else {
++				hs_bbd_state = 0;
++			}
++			break;
++		case 3: /* escaped byte in packet */
++			if (b == BBD_EOP) {
++				hs_bbd_process_packet(hs_bbd_rxbuf, hs_bbd_rxlen);
++				hs_bbd_rxlen = 0;
++				hs_bbd_state = 0;
++			} else if (b == BBD_SOP) {
++				hs_bbd_rxlen = 0;
++				hs_bbd_state = 2;
++			} else if (b == BBD_ESC_ESC || b == BBD_ESC_XON || b == BBD_ESC_XOFF) {
++				uint8_t lit = (b == BBD_ESC_ESC) ? BBD_ESC :
++				    (b == BBD_ESC_XON ? BBD_XON : BBD_XOFF);
++				if (hs_bbd_rxlen < sizeof(hs_bbd_rxbuf)) {
++					hs_bbd_rxbuf[hs_bbd_rxlen++] = lit;
++					hs_bbd_state = 2;
++				} else {
++					hs_bbd_state = 0;
++				}
++			} else {
++				hs_bbd_state = 0;
++			}
++			break;
++		}
++	}
++}
++
++/* Encode an SSP command into a BBD RPC 0x21 packet and send via SSI */
++static int
++hs_bbd_send_ssp_locked(const uint8_t *ssp, uint16_t ssp_len)
++{
++	uint8_t raw[300];
++	uint8_t enc[620];
++	uint32_t rlen = 0, elen = 0;
++
++	if (ssp_len > 250u) {
++		return -1;
++	}
++	uint16_t rpc_len = (uint16_t)(ssp_len + 2u);
++	uint16_t payload_len = (uint16_t)(1u + (rpc_len >= 0x80u ? 2u : 1u) + rpc_len);
++
++	raw[rlen++] = hs_bbd_tx_seq++;
++	raw[rlen++] = (uint8_t)(payload_len & 0xffu);
++	uint8_t flags = 0x01u; /* reliable seq */
++	if (payload_len > 0xffu) {
++		flags |= 0x40u;
++	}
++	raw[rlen++] = flags;
++	raw[rlen++] = hs_bbd_rel_seq++;
++	if (payload_len > 0xffu) {
++		raw[rlen++] = (uint8_t)(payload_len >> 8);
++	}
++	/* RPC ID 0x21 + varint len + 2-byte LE ssp_len + ssp bytes */
++	raw[rlen++] = BBD_RPC_SSP;
++	if (rpc_len >= 0x80u) {
++		raw[rlen++] = (uint8_t)(0x80u | (rpc_len >> 8));
++		raw[rlen++] = (uint8_t)(rpc_len & 0xffu);
++	} else {
++		raw[rlen++] = (uint8_t)rpc_len;
++	}
++	raw[rlen++] = (uint8_t)(ssp_len & 0xffu);
++	raw[rlen++] = (uint8_t)(ssp_len >> 8);
++	bcopy(ssp, raw + rlen, ssp_len);
++	rlen += ssp_len;
++
++	raw[rlen] = hs_bbd_crc8(raw + 1, rlen - 1u);
++	rlen++;
++
++	/* Frame with SOP (0xB0 0x00), escape 0xB0/0x11/0x13, EOP (0xB0 0x01) */
++	enc[elen++] = BBD_ESC;
++	enc[elen++] = BBD_SOP;
++	for (uint32_t i = 0; i < rlen; i++) {
++		uint8_t b = raw[i];
++		if (b == BBD_ESC) {
++			enc[elen++] = BBD_ESC;
++			enc[elen++] = BBD_ESC_ESC;
++		} else if (b == BBD_XON) {
++			enc[elen++] = BBD_ESC;
++			enc[elen++] = BBD_ESC_XON;
++		} else if (b == BBD_XOFF) {
++			enc[elen++] = BBD_ESC;
++			enc[elen++] = BBD_ESC_XOFF;
++		} else {
++			enc[elen++] = b;
++		}
++	}
++	enc[elen++] = BBD_ESC;
++	enc[elen++] = BBD_EOP;
++
++	return hs_ssi_write_locked(enc, elen, true);
++}
++
++/* ============================================================================
++ * Part 4: Worker Thread (Screen-Off Gated for 0389-0397 Apollo C2 Compliance)
++ * ============================================================================ */
++
++static void
++hs_pt_ring_push(const uint8_t *buf, uint32_t n)
++{
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t next = (hs_pt_head + 1u) % HS_PT_RING_SZ;
++		if (next == hs_pt_tail) {
++			break;
++		}
++		hs_pt_ring[hs_pt_head] = buf[i];
++		hs_pt_head = next;
++	}
++}
++
++static void
++hs_worker_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint8_t buf[256];
++
++	hs_msleep(2000);
++	lck_mtx_lock(&hs_mtx);
++	hs_spi1_init_hw();
++	lck_mtx_unlock(&hs_mtx);
++
++	for (;;) {
++		if (!hs_enable || !hs_hw_ready) {
++			hs_msleep(2000);
++			continue;
++		}
++
++		/* Screen-off power gating (0389-0397): never poll rapidly during display off */
++		uint64_t off_at = __atomic_load_n(&herolte_screen_off_at, __ATOMIC_ACQUIRE);
++		if (off_at != 0) {
++			if (!hs_suspended) {
++				lck_mtx_lock(&hs_mtx);
++				if (hs_mode == HS_MODE_BBD_SSP) {
++					uint8_t cmd[2] = { SSP_CMD_AP_STATUS_SUSPEND, 0 };
++					(void)hs_bbd_send_ssp_locked(cmd, 1);
++				}
++				hs_mcu_req(0);
++				hs_suspended = true;
++				lck_mtx_unlock(&hs_mtx);
++			}
++			hs_msleep(2000);
++			continue;
++		}
++
++		if (hs_suspended) {
++			lck_mtx_lock(&hs_mtx);
++			hs_suspended = false;
++			if (hs_mode == HS_MODE_BBD_SSP) {
++				uint8_t cmd[2] = { SSP_CMD_AP_STATUS_RESUME, 0 };
++				(void)hs_bbd_send_ssp_locked(cmd, 1);
++			}
++			lck_mtx_unlock(&hs_mtx);
++		}
++
++		int mode = hs_mode;
++		if (mode == HS_MODE_IDLE) {
++			hs_msleep(500);
++			continue;
++		}
++
++		if (hs_host_req()) {
++			lck_mtx_lock(&hs_mtx);
++			int n = hs_ssi_read_locked(buf, sizeof(buf), true);
++			if (n > 0) {
++				if (hs_mode == HS_MODE_PASSTHRU) {
++					hs_pt_ring_push(buf, (uint32_t)n);
++				} else if (hs_mode == HS_MODE_BBD_SSP) {
++					hs_bbd_feed_bytes(buf, (uint32_t)n);
++				}
++			}
++			lck_mtx_unlock(&hs_mtx);
++			hs_msleep(10);
++		} else {
++			hs_msleep(mode == HS_MODE_PASSTHRU ? 20 : 50);
++		}
++	}
++}
++
++/* ============================================================================
++ * Part 5: /dev/herolte-ssp Character Device + Sysctls + IOKit Hooks
++ * ============================================================================ */
++
++struct herolte_ssp_status {
++	uint32_t hw_ready;
++	uint32_t mode;
++	uint32_t gpio_bits;     /* bit0=gps_pwr, bit1=host_req, bit2=mcu_req, bit3=mcu_resp, bit4=batch_wake */
++	uint32_t spi_ch_cfg;
++	uint32_t spi_clk_cfg;
++	uint32_t spi_status;
++	uint32_t ssi_tx_cnt;
++	uint32_t ssi_rx_cnt;
++	uint32_t ssi_err_cnt;
++	uint32_t mcu_wake_to;
++	uint32_t bbd_pkt_cnt;
++	uint32_t bbd_crc_err;
++	uint32_t ssp_pkt_cnt;
++	uint32_t ssp_chipid;
++	int32_t  tmu_mc[4];
++	int32_t  batt_mc;
++	int16_t  acc[3];
++	int16_t  gyro[3];
++	uint32_t lux;
++	uint16_t prox_raw;
++	uint8_t  prox_det;
++	uint8_t  pad;
++};
++
++struct herolte_ssp_inject {
++	uint32_t kind;          /* 0=accel, 1=gyro, 2=als, 3=prox, 4=compass, 5=baro */
++	int32_t  v[4];
++};
++
++struct herolte_ssp_cmd {
++	uint32_t len;
++	uint8_t  data[256];
++};
++
++#define HEROLTE_SSP_IOC_STATUS      _IOR('S', 1, struct herolte_ssp_status)
++#define HEROLTE_SSP_IOC_SET_MODE    _IOW('S', 2, uint32_t)
++#define HEROLTE_SSP_IOC_RESET       _IOW('S', 3, uint32_t) /* 0=low, 1=high, 2=pulse low->high */
++#define HEROLTE_SSP_IOC_SEND_SSP    _IOW('S', 4, struct herolte_ssp_cmd)
++#define HEROLTE_SSP_IOC_INJECT      _IOW('S', 5, struct herolte_ssp_inject)
++#define HEROLTE_SSP_IOC_RAW_XFER    _IOWR('S', 6, struct herolte_ssp_cmd)
++#define HEROLTE_SSP_IOC_MCU_REQ     _IOW('S', 7, uint32_t)
++
++static int
++hs_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static int
++hs_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static int
++hs_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	uint8_t tmp[256];
++	uint32_t n = 0;
++
++	lck_mtx_lock(&hs_mtx);
++	while (n < sizeof(tmp) && n < (uint32_t)uio_resid(uio) && hs_pt_tail != hs_pt_head) {
++		tmp[n++] = hs_pt_ring[hs_pt_tail];
++		hs_pt_tail = (hs_pt_tail + 1u) % HS_PT_RING_SZ;
++	}
++	/* If ring empty and HOST_REQ is asserted in PassThru mode, perform immediate SSI read */
++	if (n == 0 && hs_mode == HS_MODE_PASSTHRU && hs_hw_ready && hs_host_req()) {
++		uint32_t want = (uint32_t)uio_resid(uio);
++		if (want > sizeof(tmp)) want = sizeof(tmp);
++		int r = hs_ssi_read_locked(tmp, want, true);
++		if (r > 0) n = (uint32_t)r;
++	}
++	lck_mtx_unlock(&hs_mtx);
++
++	if (n == 0) {
++		return 0;
++	}
++	return uiomove((caddr_t)tmp, (int)n, uio);
++}
++
++static int
++hs_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	uint8_t tmp[254];
++	int err = 0;
++
++	while (uio_resid(uio) > 0) {
++		uint32_t chunk = (uint32_t)uio_resid(uio);
++		if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
++		err = uiomove((caddr_t)tmp, (int)chunk, uio);
++		if (err) {
++			break;
++		}
++		lck_mtx_lock(&hs_mtx);
++		int r = hs_ssi_write_locked(tmp, chunk, true);
++		lck_mtx_unlock(&hs_mtx);
++		if (r < 0) {
++			return EIO;
++		}
++	}
++	return err;
++}
++
++static int
++hs_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused struct proc *p)
++{
++	switch (cmd) {
++	case HEROLTE_SSP_IOC_STATUS: {
++		struct herolte_ssp_status *st = (struct herolte_ssp_status *)data;
++		bzero(st, sizeof(*st));
++		lck_mtx_lock(&hs_mtx);
++		st->hw_ready = hs_hw_ready ? 1u : 0u;
++		st->mode = (uint32_t)hs_mode;
++		st->gpio_bits = ((uint32_t)hs_gps_pwr_rd() << 0) |
++		    ((uint32_t)hs_host_req()   << 1) |
++		    ((uint32_t)hs_mcu_req_rd() << 2) |
++		    ((uint32_t)hs_mcu_resp()   << 3) |
++		    ((uint32_t)hs_batch_wake() << 4);
++		if (hs_hw_ready) {
++			st->spi_ch_cfg  = hs_rd(hs_spi1, SPI_CH_CFG);
++			st->spi_clk_cfg = hs_rd(hs_spi1, SPI_CLK_CFG);
++			st->spi_status  = hs_rd(hs_spi1, SPI_STATUS);
++		}
++		st->ssi_tx_cnt  = hs_ssi_tx_cnt;
++		st->ssi_rx_cnt  = hs_ssi_rx_cnt;
++		st->ssi_err_cnt = hs_ssi_err_cnt;
++		st->mcu_wake_to = hs_mcu_wake_to;
++		st->bbd_pkt_cnt = hs_bbd_pkt_cnt;
++		st->bbd_crc_err = hs_bbd_crc_err;
++		st->ssp_pkt_cnt = hs_ssp_pkt_cnt;
++		st->ssp_chipid  = hs_ssp_chipid;
++		for (unsigned i = 0; i < 4; i++) {
++			st->tmu_mc[i] = hs_tmu_read_mc(i);
++		}
++		st->batt_mc = hs_batt_read_mc();
++		for (unsigned i = 0; i < 3; i++) {
++			st->acc[i] = hs_last_acc[i];
++			st->gyro[i] = hs_last_gyro[i];
++		}
++		st->lux = hs_last_lux;
++		st->prox_raw = hs_last_prox_raw;
++		st->prox_det = hs_last_prox_det;
++		lck_mtx_unlock(&hs_mtx);
++		return 0;
++	}
++	case HEROLTE_SSP_IOC_SET_MODE: {
++		uint32_t m = *(uint32_t *)data;
++		if (m > HS_MODE_BBD_SSP) {
++			return EINVAL;
++		}
++		lck_mtx_lock(&hs_mtx);
++		hs_mode = (int)m;
++		hs_bbd_state = 0;
++		hs_bbd_rxlen = 0;
++		hs_pt_head = hs_pt_tail = 0;
++		lck_mtx_unlock(&hs_mtx);
++		return 0;
++	}
++	case HEROLTE_SSP_IOC_RESET: {
++		uint32_t op = *(uint32_t *)data;
++		lck_mtx_lock(&hs_mtx);
++		if (op == 0) {
++			hs_gps_pwr(0);
++		} else if (op == 1) {
++			hs_gps_pwr(1);
++		} else {
++			hs_gps_pwr(0);
++			delay(20000);
++			hs_gps_pwr(1);
++			delay(20000);
++		}
++		lck_mtx_unlock(&hs_mtx);
++		return 0;
++	}
++	case HEROLTE_SSP_IOC_SEND_SSP: {
++		struct herolte_ssp_cmd *sc = (struct herolte_ssp_cmd *)data;
++		if (sc->len == 0 || sc->len > 250u) {
++			return EINVAL;
++		}
++		lck_mtx_lock(&hs_mtx);
++		int r = hs_bbd_send_ssp_locked(sc->data, (uint16_t)sc->len);
++		lck_mtx_unlock(&hs_mtx);
++		return r < 0 ? EIO : 0;
++	}
++	case HEROLTE_SSP_IOC_INJECT: {
++		struct herolte_ssp_inject *inj = (struct herolte_ssp_inject *)data;
++		switch (inj->kind) {
++		case 0:
++			sweet_hid_accel(inj->v[0], inj->v[1], inj->v[2]);
++			return 0;
++		case 1:
++			sweet_hid_gyro(inj->v[0], inj->v[1], inj->v[2]);
++			return 0;
++		case 2:
++			sweet_hid_als((uint32_t)inj->v[0], (uint32_t)inj->v[1],
++			    (uint32_t)inj->v[2], (uint32_t)inj->v[3], (uint32_t)inj->v[1]);
++			return 0;
++		case 3:
++			sweet_hid_prox(inj->v[0] ? 1 : 0, (uint32_t)inj->v[1]);
++			return 0;
++		case 4:
++			sweet_hid_compass(inj->v[0], inj->v[1], inj->v[2]);
++			return 0;
++		case 5:
++			sweet_hid_baro(inj->v[0]);
++			return 0;
++		default:
++			return EINVAL;
++		}
++	}
++	case HEROLTE_SSP_IOC_RAW_XFER: {
++		struct herolte_ssp_cmd *sc = (struct herolte_ssp_cmd *)data;
++		uint8_t rx[256];
++		if (sc->len == 0 || sc->len > sizeof(rx)) {
++			return EINVAL;
++		}
++		lck_mtx_lock(&hs_mtx);
++		bool ok = hs_spi1_xfer_locked(sc->data, rx, sc->len);
++		lck_mtx_unlock(&hs_mtx);
++		if (!ok) {
++			return EIO;
++		}
++		bcopy(rx, sc->data, sc->len);
++		return 0;
++	}
++	case HEROLTE_SSP_IOC_MCU_REQ: {
++		uint32_t v = *(uint32_t *)data;
++		lck_mtx_lock(&hs_mtx);
++		hs_mcu_req(v ? 1 : 0);
++		lck_mtx_unlock(&hs_mtx);
++		return 0;
++	}
++	default:
++		return ENOTTY;
++	}
++}
++
++static const struct cdevsw hs_cdevsw = {
++	.d_open     = hs_dev_open,
++	.d_close    = hs_dev_close,
++	.d_read     = hs_dev_read,
++	.d_write    = hs_dev_write,
++	.d_ioctl    = hs_dev_ioctl,
++	.d_stop     = eno_stop,
++	.d_reset    = eno_reset,
++	.d_ttys     = NULL,
++	.d_select   = eno_select,
++	.d_mmap     = eno_mmap,
++	.d_strategy = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type     = 0,
++};
++
++/* Called by SweetHIDSensors.cpp when iOS clients open/close a sensor service */
++void
++herolte_sensors_client_active(int sensor_bit, int active)
++{
++	if (sensor_bit < 0 || sensor_bit > 7 || !hs_mtx_ready) {
++		return;
++	}
++	lck_mtx_lock(&hs_mtx);
++	if (active) {
++		hs_client_mask |= (1u << sensor_bit);
++	} else {
++		hs_client_mask &= ~(1u << sensor_bit);
++	}
++	lck_mtx_unlock(&hs_mtx);
++}
++
++/* ---- Sysctls ---- */
++static int
++sysctl_herolte_tmu(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	char buf[128];
++	int t0 = hs_tmu_read_mc(0), t1 = hs_tmu_read_mc(1);
++	int t2 = hs_tmu_read_mc(2), t3 = hs_tmu_read_mc(3);
++	int tb = hs_batt_read_mc();
++	int n = snprintf(buf, sizeof(buf),
++	    "big=%d.%d little=%d.%d gpu=%d.%d isp=%d.%d batt=%d.%d mask=%#x",
++	    t0 / 1000, (t0 % 1000) / 100,
++	    t1 / 1000, (t1 % 1000) / 100,
++	    t2 / 1000, (t2 % 1000) / 100,
++	    t3 / 1000, (t3 % 1000) / 100,
++	    tb / 1000, (tb % 1000) / 100,
++	    hs_tmu_valid_mask);
++	if (n < 0) n = 0;
++	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
++}
++SYSCTL_PROC(_kern, OID_AUTO, herolte_tmu, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_herolte_tmu, "A", "Exynos 8890 TMU and battery temperatures");
++
++static int
++sysctl_herolte_sensors_state(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	char buf[256];
++	int n = snprintf(buf, sizeof(buf),
++	    "hw=%d mode=%d susp=%d clients=%#x pwr=%d hreq=%d mreq=%d mresp=%d bwake=%d "
++	    "ssi=%u/%u err=%u wto=%u bbd=%u crc=%u ssp=%u id=%#x "
++	    "acc=%d,%d,%d gyro=%d,%d,%d lux=%u prox=%u/%u",
++	    hs_hw_ready ? 1 : 0, hs_mode, hs_suspended ? 1 : 0, hs_client_mask,
++	    hs_gps_pwr_rd(), hs_host_req(), hs_mcu_req_rd(), hs_mcu_resp(), hs_batch_wake(),
++	    hs_ssi_tx_cnt, hs_ssi_rx_cnt, hs_ssi_err_cnt, hs_mcu_wake_to,
++	    hs_bbd_pkt_cnt, hs_bbd_crc_err, hs_ssp_pkt_cnt, hs_ssp_chipid,
++	    hs_last_acc[0], hs_last_acc[1], hs_last_acc[2],
++	    hs_last_gyro[0], hs_last_gyro[1], hs_last_gyro[2],
++	    hs_last_lux, hs_last_prox_det, hs_last_prox_raw);
++	if (n < 0) n = 0;
++	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
++}
++SYSCTL_PROC(_kern, OID_AUTO, herolte_sensors_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_herolte_sensors_state, "A", "BCM4774 SPI1 SSP sensor hub status");
++
++SYSCTL_INT(_kern, OID_AUTO, herolte_sensors_enable, CTLFLAG_RW | CTLFLAG_LOCKED,
++    __DECONST(int *, &hs_enable), 0, "Enable BCM4774 SPI1 sensor hub worker");
++
++void
++herolte_sensors_probe(void)
++{
++	uint32_t dis = 0;
++	int en = hs_enable;
++	if (PE_parse_boot_argn("herosensors", &en, sizeof(en))) {
++		hs_enable = en;
++	}
++	PE_parse_boot_argn("herosensors_off", &dis, sizeof(dis));
++	if (dis) {
++		hs_enable = 0;
++	}
++
++	hs_tmu_init();
++
++	hs_lck_grp = lck_grp_alloc_init("herolte_sensors", LCK_GRP_ATTR_NULL);
++	lck_mtx_init(&hs_mtx, hs_lck_grp, LCK_ATTR_NULL);
++	hs_mtx_ready = true;
++
++	int major = cdevsw_add(-1, &hs_cdevsw);
++	if (major < 0 ||
++	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0660, "herolte-ssp") == NULL) {
++		printf("HEROLTE SENSORS: failed to create /dev/herolte-ssp\n");
++	} else {
++		printf("HEROLTE SENSORS: /dev/herolte-ssp ready (major %d)\n", major);
++	}
++
++	thread_t th = THREAD_NULL;
++	if (kernel_thread_start(hs_worker_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index e72b03f..415dcb1 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -21,6 +21,7 @@ iokit/Kernel/arm/HeroGPU.cpp                                     optional iokitc
+ iokit/Kernel/arm/SweetWLAN.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/SweetNetworkStack.cpp                           optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
++iokit/Kernel/arm/hid/SweetHIDSensors.cpp                         optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp             optional iokitcpp
+diff --git a/iokit/Kernel/arm/hid/SweetHIDSensors.cpp b/iokit/Kernel/arm/hid/SweetHIDSensors.cpp
+new file mode 100644
+index 0000000..347e788
+--- /dev/null
++++ b/iokit/Kernel/arm/hid/SweetHIDSensors.cpp
+@@ -0,0 +1,656 @@
++/*
++ * HEROLTE: IOHIDEventService providers for Exynos 8890 TMU thermal sensors
++ * and BCM4774/BCM4773 SSP motion/environment sensors (accel, gyro, ALS,
++ * proximity, compass, barometer).
++ *
++ * Spawned by SweetHIDSensorsHub (matched once on IOResources) so all thermal
++ * and sensor nubs register with iOS's IOHIDEventSystem (thermalmonitord,
++ * backboardd, locationd/CoreMotion) without extra background timers.
++ */
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSString.h>
++#include <pexpert/pexpert.h>
++
++#include "IOHIDEventService.h"
++#include "IOHIDEvent.h"
++#include "IOHIDKeys.h"
++#include "IOHIDPrivateKeys.h"
++#include "IOHIDUsageTables.h"
++
++extern "C" {
++uint64_t mach_absolute_time(void);
++int      herolte_sensors_read_temp_fixed(int sensor_idx, int32_t *out_fixed);
++void     herolte_sensors_client_active(int sensor_bit, int active);
++}
++
++/* AppleVendor HID usage page & usages verified from iOS 16.7.16 thermalmonitord & backboardd */
++#define kHeroHIDPage_AppleVendor                0xff00u
++#define kHeroHIDUsage_AppleVendor_Accel         0x0003u
++#define kHeroHIDUsage_AppleVendor_ALS           0x0004u
++#define kHeroHIDUsage_AppleVendor_Temperature   0x0005u
++#define kHeroHIDUsage_AppleVendor_Compass       0x0006u
++#define kHeroHIDUsage_AppleVendor_Proximity     0x0008u
++#define kHeroHIDUsage_AppleVendor_Gyro          0x0009u
++
++/* ============================================================================
++ * Thermal IOHIDEventService nub (on-demand copyEvent -> TMU / MAX77854 temp)
++ * ============================================================================ */
++
++struct HeroThermalDesc {
++	int         index;
++	UInt32      productID;
++	const char *productName;
++};
++
++static const HeroThermalDesc kHeroThermalDescs[] = {
++	{  0, 0x0100, "TG0B" },
++	{  1, 0x0101, "PMGR SOC Die Temp Sensor0" },
++	{  2, 0x0102, "Avg: PMGR SOC Die Temp Sensor0" },
++	{  3, 0x0103, "Max: PMGR SOC Die Temp Sensor0" },
++	{  4, 0x0104, "PMGR SOC Die Temp Sensor1" },
++	{  5, 0x0105, "Avg: PMGR SOC Die Temp Sensor1" },
++	{  6, 0x0106, "Max: PMGR SOC Die Temp Sensor1" },
++	{  7, 0x0107, "PMGR SOC Die Temp Sensor2" },
++	{  8, 0x0108, "Avg: PMGR SOC Die Temp Sensor2" },
++	{  9, 0x0109, "Max: PMGR SOC Die Temp Sensor2" },
++	{ 10, 0x010a, "PMGR SOC Die Temp Sensor3" },
++	{ 11, 0x010b, "Avg: PMGR SOC Die Temp Sensor3" },
++	{ 12, 0x010c, "Max: PMGR SOC Die Temp Sensor3" },
++	{ 13, 0x010d, "PMU tdev1" },
++	{ 14, 0x010e, "PMU tdev2" },
++	{ 15, 0x010f, "PMU tdev3" },
++	{ 16, 0x0110, "PMU tdev4" },
++	{ 17, 0x0111, "PMU tdev5" },
++	{ 18, 0x0112, "PMU tcal" },
++	{ 19, 0x0113, "PMU tjunc" },
++};
++
++class SweetHIDThermalSensor : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDThermalSensor);
++public:
++	bool initWithDesc(const HeroThermalDesc *desc);
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0,
++	    IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHeroHIDPage_AppleVendor; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHeroHIDUsage_AppleVendor_Temperature; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return fProductID; }
++	virtual UInt32 getReportInterval() APPLE_KEXT_OVERRIDE { return 1000000; }
++	virtual OSString *getProduct() APPLE_KEXT_OVERRIDE { return OSString::withCString(fProductName); }
++	virtual OSString *getTransport() APPLE_KEXT_OVERRIDE { return OSString::withCString("PMGR"); }
++private:
++	int         fIndex;
++	UInt32      fProductID;
++	const char *fProductName;
++};
++OSDefineMetaClassAndStructors(SweetHIDThermalSensor, IOHIDEventService);
++
++bool
++SweetHIDThermalSensor::initWithDesc(const HeroThermalDesc *desc)
++{
++	if (!IOHIDEventService::init()) {
++		return false;
++	}
++	fIndex = desc->index;
++	fProductID = desc->productID;
++	fProductName = desc->productName;
++	return true;
++}
++
++bool
++SweetHIDThermalSensor::start(IOService *provider)
++{
++	if (!IOHIDEventService::start(provider)) {
++		return false;
++	}
++	setName(fProductName);
++	registerService();
++	return true;
++}
++
++IOHIDEvent *
++SweetHIDThermalSensor::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused,
++    IOOptionBits options __unused)
++{
++	if (type != kIOHIDEventTypeTemperature && type != kIOHIDEventTypeNULL) {
++		return NULL;
++	}
++	int32_t temp_fixed = 35 << 16;
++	(void)herolte_sensors_read_temp_fixed(fIndex, &temp_fixed);
++	return IOHIDEvent::temperatureEvent(mach_absolute_time(), (IOFixed)temp_fixed, 0);
++}
++
++/* ============================================================================
++ * Motion & Environment IOHIDEventService nubs (fed by BCM4774 SSP driver)
++ * ============================================================================ */
++
++class SweetHIDAccel : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDAccel);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual bool open(IOService *client, IOOptionBits options, void *context, Action action) APPLE_KEXT_OVERRIDE;
++	virtual void close(IOService *forClient, IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0,
++	    IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	void push(int32_t fx, int32_t fy, int32_t fz);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHeroHIDPage_AppleVendor; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHeroHIDUsage_AppleVendor_Accel; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 0x0201; }
++	virtual OSString *getProduct() APPLE_KEXT_OVERRIDE { return OSString::withCString("AppleSPUAccel"); }
++private:
++	IOFixed fX, fY, fZ;
++	UInt32  fSeq;
++};
++OSDefineMetaClassAndStructors(SweetHIDAccel, IOHIDEventService);
++
++class SweetHIDGyro : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDGyro);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual bool open(IOService *client, IOOptionBits options, void *context, Action action) APPLE_KEXT_OVERRIDE;
++	virtual void close(IOService *forClient, IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0,
++	    IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	void push(int32_t fx, int32_t fy, int32_t fz);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHeroHIDPage_AppleVendor; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHeroHIDUsage_AppleVendor_Gyro; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 0x0202; }
++	virtual OSString *getProduct() APPLE_KEXT_OVERRIDE { return OSString::withCString("AppleSPUGyro"); }
++private:
++	IOFixed fX, fY, fZ;
++	UInt32  fSeq;
++};
++OSDefineMetaClassAndStructors(SweetHIDGyro, IOHIDEventService);
++
++class SweetHIDALS : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDALS);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual bool open(IOService *client, IOOptionBits options, void *context, Action action) APPLE_KEXT_OVERRIDE;
++	virtual void close(IOService *forClient, IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0,
++	    IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	void push(uint32_t lux, uint32_t c, uint32_t r, uint32_t g, uint32_t b);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHeroHIDPage_AppleVendor; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHeroHIDUsage_AppleVendor_ALS; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 0x0203; }
++	virtual UInt32 getReportInterval() APPLE_KEXT_OVERRIDE { return 250000; }
++	virtual OSString *getProduct() APPLE_KEXT_OVERRIDE { return OSString::withCString("AppleSPUALS"); }
++private:
++	UInt32 fLux, fC, fR, fG, fB;
++};
++OSDefineMetaClassAndStructors(SweetHIDALS, IOHIDEventService);
++
++class SweetHIDProx : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDProx);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual bool open(IOService *client, IOOptionBits options, void *context, Action action) APPLE_KEXT_OVERRIDE;
++	virtual void close(IOService *forClient, IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0,
++	    IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	void push(int near, uint32_t raw);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Sensor; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return 0x0011; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 0x0204; }
++	virtual UInt32 getReportInterval() APPLE_KEXT_OVERRIDE { return 100000; }
++	virtual OSString *getProduct() APPLE_KEXT_OVERRIDE { return OSString::withCString("AppleSPUProx"); }
++private:
++	IOHIDProximityDetectionMask fMask;
++	UInt32 fRaw;
++};
++OSDefineMetaClassAndStructors(SweetHIDProx, IOHIDEventService);
++
++class SweetHIDCompass : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDCompass);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual bool open(IOService *client, IOOptionBits options, void *context, Action action) APPLE_KEXT_OVERRIDE;
++	virtual void close(IOService *forClient, IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0,
++	    IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	void push(int32_t fx, int32_t fy, int32_t fz);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHeroHIDPage_AppleVendor; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHeroHIDUsage_AppleVendor_Compass; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 0x0205; }
++	virtual UInt32 getReportInterval() APPLE_KEXT_OVERRIDE { return 50000; }
++	virtual OSString *getProduct() APPLE_KEXT_OVERRIDE { return OSString::withCString("AppleSPUCompass"); }
++private:
++	IOFixed fX, fY, fZ;
++	UInt32  fSeq;
++};
++OSDefineMetaClassAndStructors(SweetHIDCompass, IOHIDEventService);
++
++class SweetHIDBaro : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDBaro);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual bool open(IOService *client, IOOptionBits options, void *context, Action action) APPLE_KEXT_OVERRIDE;
++	virtual void close(IOService *forClient, IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0,
++	    IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	void push(int32_t fp);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Sensor; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Snsr_Environmental_AtmosphericPressure; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 0x0206; }
++	virtual UInt32 getReportInterval() APPLE_KEXT_OVERRIDE { return 250000; }
++	virtual OSString *getProduct() APPLE_KEXT_OVERRIDE { return OSString::withCString("AppleSPUPressure"); }
++private:
++	IOFixed fPressure;
++	UInt32  fSeq;
++};
++OSDefineMetaClassAndStructors(SweetHIDBaro, IOHIDEventService);
++
++static SweetHIDAccel   *gSweetAccel;
++static SweetHIDGyro    *gSweetGyro;
++static SweetHIDALS     *gSweetALS;
++static SweetHIDProx    *gSweetProx;
++static SweetHIDCompass *gSweetCompass;
++static SweetHIDBaro    *gSweetBaro;
++
++/* ---- SweetHIDAccel ---- */
++bool
++SweetHIDAccel::start(IOService *provider)
++{
++	if (!IOHIDEventService::start(provider)) return false;
++	fX = 0; fY = -(1 << 16); fZ = 0; fSeq = 0; /* default upright portrait */
++	setName("AppleSPUAccel");
++	gSweetAccel = this;
++	registerService();
++	return true;
++}
++
++bool
++SweetHIDAccel::open(IOService *client, IOOptionBits options, void *context, Action action)
++{
++	bool ok = IOHIDEventService::open(client, options, context, action);
++	if (ok) herolte_sensors_client_active(0, 1);
++	return ok;
++}
++
++void
++SweetHIDAccel::close(IOService *forClient, IOOptionBits options)
++{
++	IOHIDEventService::close(forClient, options);
++	if (!_clients || _clients->getCount() == 0) herolte_sensors_client_active(0, 0);
++}
++
++IOHIDEvent *
++SweetHIDAccel::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOptionBits options __unused)
++{
++	if (type != kIOHIDEventTypeAccelerometer && type != kIOHIDEventTypeNULL) return NULL;
++	return IOHIDEvent::accelerometerEvent(mach_absolute_time(), fX, fY, fZ, 0, 0, fSeq, 0);
++}
++
++void
++SweetHIDAccel::push(int32_t fx, int32_t fy, int32_t fz)
++{
++	fX = (IOFixed)fx; fY = (IOFixed)fy; fZ = (IOFixed)fz;
++	IOHIDEvent *ev = IOHIDEvent::accelerometerEvent(mach_absolute_time(), fX, fY, fZ, 0, 0, ++fSeq, 0);
++	if (ev) {
++		dispatchEvent(ev);
++		ev->release();
++	}
++}
++
++/* ---- SweetHIDGyro ---- */
++bool
++SweetHIDGyro::start(IOService *provider)
++{
++	if (!IOHIDEventService::start(provider)) return false;
++	fX = 0; fY = 0; fZ = 0; fSeq = 0;
++	setName("AppleSPUGyro");
++	gSweetGyro = this;
++	registerService();
++	return true;
++}
++
++bool
++SweetHIDGyro::open(IOService *client, IOOptionBits options, void *context, Action action)
++{
++	bool ok = IOHIDEventService::open(client, options, context, action);
++	if (ok) herolte_sensors_client_active(1, 1);
++	return ok;
++}
++
++void
++SweetHIDGyro::close(IOService *forClient, IOOptionBits options)
++{
++	IOHIDEventService::close(forClient, options);
++	if (!_clients || _clients->getCount() == 0) herolte_sensors_client_active(1, 0);
++}
++
++IOHIDEvent *
++SweetHIDGyro::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOptionBits options __unused)
++{
++	if (type != kIOHIDEventTypeGyro && type != kIOHIDEventTypeNULL) return NULL;
++	return IOHIDEvent::gyroEvent(mach_absolute_time(), fX, fY, fZ, 0, 0, fSeq, 0);
++}
++
++void
++SweetHIDGyro::push(int32_t fx, int32_t fy, int32_t fz)
++{
++	fX = (IOFixed)fx; fY = (IOFixed)fy; fZ = (IOFixed)fz;
++	IOHIDEvent *ev = IOHIDEvent::gyroEvent(mach_absolute_time(), fX, fY, fZ, 0, 0, ++fSeq, 0);
++	if (ev) {
++		dispatchEvent(ev);
++		ev->release();
++	}
++}
++
++/* ---- SweetHIDALS ---- */
++bool
++SweetHIDALS::start(IOService *provider)
++{
++	if (!IOHIDEventService::start(provider)) return false;
++	fLux = 250; fC = 250; fR = 250; fG = 250; fB = 250;
++	setName("AppleSPUALS");
++	gSweetALS = this;
++	registerService();
++	return true;
++}
++
++bool
++SweetHIDALS::open(IOService *client, IOOptionBits options, void *context, Action action)
++{
++	bool ok = IOHIDEventService::open(client, options, context, action);
++	if (ok) herolte_sensors_client_active(2, 1);
++	return ok;
++}
++
++void
++SweetHIDALS::close(IOService *forClient, IOOptionBits options)
++{
++	IOHIDEventService::close(forClient, options);
++	if (!_clients || _clients->getCount() == 0) herolte_sensors_client_active(2, 0);
++}
++
++IOHIDEvent *
++SweetHIDALS::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOptionBits options __unused)
++{
++	if (type != kIOHIDEventTypeAmbientLightSensor && type != kIOHIDEventTypeNULL) return NULL;
++	return IOHIDEvent::ambientLightSensorEvent(mach_absolute_time(), fLux, fC, fR, fG, fB, 0);
++}
++
++void
++SweetHIDALS::push(uint32_t lux, uint32_t c, uint32_t r, uint32_t g, uint32_t b)
++{
++	fLux = lux; fC = c; fR = r; fG = g; fB = b;
++	IOHIDEvent *ev = IOHIDEvent::ambientLightSensorEvent(mach_absolute_time(), fLux, fC, fR, fG, fB, 0);
++	if (ev) {
++		dispatchEvent(ev);
++		ev->release();
++	}
++}
++
++/* ---- SweetHIDProx ---- */
++bool
++SweetHIDProx::start(IOService *provider)
++{
++	if (!IOHIDEventService::start(provider)) return false;
++	/* Publish both 0x20/0x11 (backboardd) and 0xff00/0x08 (legacy AppleVendor proximity) */
++	OSArray *pairs = OSArray::withCapacity(2);
++	if (pairs) {
++		const UInt32 pages[2]  = { kHIDPage_Sensor, kHeroHIDPage_AppleVendor };
++		const UInt32 usages[2] = { 0x0011u,         kHeroHIDUsage_AppleVendor_Proximity };
++		for (int i = 0; i < 2; i++) {
++			OSDictionary *d = OSDictionary::withCapacity(2);
++			OSNumber *p = OSNumber::withNumber(pages[i], 32);
++			OSNumber *u = OSNumber::withNumber(usages[i], 32);
++			if (d && p && u) {
++				d->setObject(kIOHIDDeviceUsagePageKey, p);
++				d->setObject(kIOHIDDeviceUsageKey, u);
++				pairs->setObject(d);
++			}
++			OSSafeReleaseNULL(d);
++			OSSafeReleaseNULL(p);
++			OSSafeReleaseNULL(u);
++		}
++		setProperty(kIOHIDDeviceUsagePairsKey, pairs);
++		pairs->release();
++	}
++	setProperty("Placement", 1ULL, 32); /* top placement required by backboardd discrete prox wrapper */
++	fMask = 0; fRaw = 0;
++	setName("AppleSPUProx");
++	gSweetProx = this;
++	registerService();
++	return true;
++}
++
++bool
++SweetHIDProx::open(IOService *client, IOOptionBits options, void *context, Action action)
++{
++	bool ok = IOHIDEventService::open(client, options, context, action);
++	if (ok) herolte_sensors_client_active(3, 1);
++	return ok;
++}
++
++void
++SweetHIDProx::close(IOService *forClient, IOOptionBits options)
++{
++	IOHIDEventService::close(forClient, options);
++	if (!_clients || _clients->getCount() == 0) herolte_sensors_client_active(3, 0);
++}
++
++IOHIDEvent *
++SweetHIDProx::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOptionBits options __unused)
++{
++	if (type != kIOHIDEventTypeProximity && type != kIOHIDEventTypeNULL) return NULL;
++	return IOHIDEvent::proximityEvent(mach_absolute_time(), fMask, fRaw, 0);
++}
++
++void
++SweetHIDProx::push(int near, uint32_t raw)
++{
++	fMask = near ? kIOHIDProximityDetectionReceiver : 0;
++	fRaw = raw;
++	IOHIDEvent *ev = IOHIDEvent::proximityEvent(mach_absolute_time(), fMask, fRaw, 0);
++	if (ev) {
++		dispatchEvent(ev);
++		ev->release();
++	}
++}
++
++/* ---- SweetHIDCompass ---- */
++bool
++SweetHIDCompass::start(IOService *provider)
++{
++	if (!IOHIDEventService::start(provider)) return false;
++	fX = 0; fY = 0; fZ = 0; fSeq = 0;
++	setName("AppleSPUCompass");
++	gSweetCompass = this;
++	registerService();
++	return true;
++}
++
++bool
++SweetHIDCompass::open(IOService *client, IOOptionBits options, void *context, Action action)
++{
++	bool ok = IOHIDEventService::open(client, options, context, action);
++	if (ok) herolte_sensors_client_active(4, 1);
++	return ok;
++}
++
++void
++SweetHIDCompass::close(IOService *forClient, IOOptionBits options)
++{
++	IOHIDEventService::close(forClient, options);
++	if (!_clients || _clients->getCount() == 0) herolte_sensors_client_active(4, 0);
++}
++
++IOHIDEvent *
++SweetHIDCompass::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOptionBits options __unused)
++{
++	if (type != kIOHIDEventTypeCompass && type != kIOHIDEventTypeNULL) return NULL;
++	return IOHIDEvent::compassEvent(mach_absolute_time(), fX, fY, fZ, 0, 0, fSeq, 0);
++}
++
++void
++SweetHIDCompass::push(int32_t fx, int32_t fy, int32_t fz)
++{
++	fX = (IOFixed)fx; fY = (IOFixed)fy; fZ = (IOFixed)fz;
++	IOHIDEvent *ev = IOHIDEvent::compassEvent(mach_absolute_time(), fX, fY, fZ, 0, 0, ++fSeq, 0);
++	if (ev) {
++		dispatchEvent(ev);
++		ev->release();
++	}
++}
++
++/* ---- SweetHIDBaro ---- */
++bool
++SweetHIDBaro::start(IOService *provider)
++{
++	if (!IOHIDEventService::start(provider)) return false;
++	fPressure = 6640435; /* 101.325 kPa in 16.16 fixed */
++	fSeq = 0;
++	setName("AppleSPUPressure");
++	gSweetBaro = this;
++	registerService();
++	return true;
++}
++
++bool
++SweetHIDBaro::open(IOService *client, IOOptionBits options, void *context, Action action)
++{
++	bool ok = IOHIDEventService::open(client, options, context, action);
++	if (ok) herolte_sensors_client_active(5, 1);
++	return ok;
++}
++
++void
++SweetHIDBaro::close(IOService *forClient, IOOptionBits options)
++{
++	IOHIDEventService::close(forClient, options);
++	if (!_clients || _clients->getCount() == 0) herolte_sensors_client_active(5, 0);
++}
++
++IOHIDEvent *
++SweetHIDBaro::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOptionBits options __unused)
++{
++	if (type != kIOHIDEventTypeAtmosphericPressure && type != kIOHIDEventTypeNULL) return NULL;
++	return IOHIDEvent::atmosphericPressureEvent(mach_absolute_time(), fPressure, fSeq, 0);
++}
++
++void
++SweetHIDBaro::push(int32_t fp)
++{
++	fPressure = (IOFixed)fp;
++	IOHIDEvent *ev = IOHIDEvent::atmosphericPressureEvent(mach_absolute_time(), fPressure, ++fSeq, 0);
++	if (ev) {
++		dispatchEvent(ev);
++		ev->release();
++	}
++}
++
++/* ============================================================================
++ * SweetHIDSensorsHub: spawns & attaches all thermal + sensor HID nubs
++ * ============================================================================ */
++
++class SweetHIDSensorsHub : public IOService {
++	OSDeclareDefaultStructors(SweetHIDSensorsHub);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(SweetHIDSensorsHub, IOService);
++
++template <typename T>
++static bool
++spawnHIDChild(IOService *parent)
++{
++	T *child = OSTypeAlloc(T);
++	if (!child) return false;
++	if (!child->init() || !child->attach(parent) || !child->start(parent)) {
++		child->detach(parent);
++		child->release();
++		return false;
++	}
++	child->release();
++	return true;
++}
++
++bool
++SweetHIDSensorsHub::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	uint32_t hid_en = 1;
++	PE_parse_boot_argn("herosensors_hid", &hid_en, sizeof(hid_en));
++	if (!hid_en) {
++		IOLog("SWEET HID: sensors hub disabled by boot-arg\n");
++		return true;
++	}
++
++	unsigned thermal_ok = 0;
++	for (unsigned i = 0; i < sizeof(kHeroThermalDescs) / sizeof(kHeroThermalDescs[0]); i++) {
++		SweetHIDThermalSensor *s = OSTypeAlloc(SweetHIDThermalSensor);
++		if (s && s->initWithDesc(&kHeroThermalDescs[i]) && s->attach(this) && s->start(this)) {
++			thermal_ok++;
++		} else if (s) {
++			s->detach(this);
++		}
++		OSSafeReleaseNULL(s);
++	}
++
++	unsigned motion_ok = 0;
++	if (spawnHIDChild<SweetHIDAccel>(this))   motion_ok++;
++	if (spawnHIDChild<SweetHIDGyro>(this))    motion_ok++;
++	if (spawnHIDChild<SweetHIDALS>(this))     motion_ok++;
++	if (spawnHIDChild<SweetHIDProx>(this))    motion_ok++;
++	if (spawnHIDChild<SweetHIDCompass>(this)) motion_ok++;
++	if (spawnHIDChild<SweetHIDBaro>(this))    motion_ok++;
++
++	registerService();
++	IOLog("SWEET HID: sensors hub registered (%u thermal, %u motion/env HID services)\n",
++	    thermal_ok, motion_ok);
++	return true;
++}
++
++/* ---- C entry points called by bsd/dev/herolte_sensors.c ---- */
++extern "C" void
++sweet_hid_accel(int32_t fx, int32_t fy, int32_t fz)
++{
++	if (gSweetAccel) gSweetAccel->push(fx, fy, fz);
++}
++
++extern "C" void
++sweet_hid_gyro(int32_t fx, int32_t fy, int32_t fz)
++{
++	if (gSweetGyro) gSweetGyro->push(fx, fy, fz);
++}
++
++extern "C" void
++sweet_hid_compass(int32_t fx, int32_t fy, int32_t fz)
++{
++	if (gSweetCompass) gSweetCompass->push(fx, fy, fz);
++}
++
++extern "C" void
++sweet_hid_als(uint32_t lux, uint32_t c, uint32_t r, uint32_t g, uint32_t b)
++{
++	if (gSweetALS) gSweetALS->push(lux, c, r, g, b);
++}
++
++extern "C" void
++sweet_hid_prox(int near, uint32_t raw)
++{
++	if (gSweetProx) gSweetProx->push(near, raw);
++}
++
++extern "C" void
++sweet_hid_baro(int32_t pressure_fixed_kpa)
++{
++	if (gSweetBaro) gSweetBaro->push(pressure_fixed_kpa);
++}
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index d1099ff..452e9f7 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -102,6 +102,11 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = HeroGPU;"
+     "   },"
++    "   {"
++    "     'IOClass'         = SweetHIDSensorsHub;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDSensorsHub;"
++    "   },"
+ #endif
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+     "   {"
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 10449ab..2db7120 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -781,6 +781,9 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	/* Mali-T880 read-only probe (bsd/dev/herolte_gpu.c). */
+ 	extern void herolte_gpu_probe(void);
+ 	herolte_gpu_probe();
++	/* Exynos 8890 TMU + BCM4774 SPI1 SSP sensor hub (bsd/dev/herolte_sensors.c). */
++	extern void herolte_sensors_probe(void);
++	herolte_sensors_probe();
+ #else
+ 	/* Exynos 7580 I2C touch. */
+ 	a5xelte_touch_probe();

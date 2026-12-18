@@ -914,6 +914,18 @@ Para el 8890 (kernel de Samsung `drivers/video/fbdev/exynos/decon_8890`, GPL; co
     - Estado final: `kern.herolte_mfc_power: 0`, `kern.herolte_mfc_status: pd=0x170000 active=0 fw=0x45181218 hw=0xa01 opens=2 up=2 down=2 frames=18 errs=0 pool=0xd6000000/128M`.
   - Regresiones: `SpringBoard`/`backboardd`/`wifip2pd`/`bluetoothd`/`mediaserverd`/`thermalmonitord` activos, `Mongoose cpu 4..7 off`, `pd-mfc`/`pd-cam0` apagados en reposo.
 
+## 2026-12-19 — hero2lte: sensores térmicos TMU HID y hub SSP BCM4774/SPI1 Etapa 1 (`0410`)
+
+- **Parche y herramienta (`xnu/patches/0410-herolte-sensors-tmu-bcm4773.patch`, `tools/herolte-ssp-ctl.c`, compilado/enlazado localmente en `artifacts/xnu-0410/kernel.development.herolte` sobre `0409`, `0` instrucciones LSE en kernel y `herolte-ssp-ctl`):**
+  - `bsd/dev/herolte_sensors.c` + `iokit/Kernel/arm/hid/SweetHIDSensors.cpp`: expone `20` servicios `IOHIDEventService` térmicos bajo demanda sin hilos de sondeo (`TG0B`, `PMGR SOC Die Temp Sensor0..3` + `Avg:`/`Max:`, `PMU tdev1..5`, `tcal`, `tjunc`), driver Exynos SPI1 (`0x14d30000`) + transporte SSI/BBD/SSP + `/dev/herolte-ssp`, y `6` nubs HID de movimiento/entorno (`AppleSPUAccel`, `AppleSPUGyro`, `AppleSPUALS`, `AppleSPUProx` con `Placement=1` requerido por `backboardd`, `AppleSPUCompass`, `AppleSPUPressure`) con suspensión en pantalla apagada (`susp=1 mreq=0`).
+- **Verificación en vivo en `hero2lte` (`backup/hero2lte/xnu-boot-0410.img` `18.448.400` B, `sha256 cf8961bc…73687f2`, flasheado sólo en `BOOT` con readback SHA-256 verificado):**
+  - Estabilidad sin crashes (`>140 s`): `backboardd` (pid `57`), `SpringBoard` (pid `27`), `thermalmonitord` (pid `54`, `0` errores `no HID services`), `wifip2pd`, `bluetoothd`, `mediaserverd` estables sin reinicios.
+  - `kern.herolte_tmu`: lecturas reales calibradas (`big=46.4 little=50.0 gpu=48.5 isp=49.0 batt=36.8 mask=0xf`).
+  - `/private/var/herolte/bin/herolte-ssp-ctl hid` (tras inyección `accel`+`ALS`): `Total IOHID services: 29`, **`Summary: thermal_ok=20 motion_env_ok=6`** (`AppleSPUAccel=(0.000, -1.000, 0.000) g`, `AppleSPUALS lux=400`, `AppleSPUPressure=101.325 kPa`, temperaturas TMU/`TG0B` en vivo).
+  - `/private/var/herolte/bin/herolte-ssp-ctl probe` (diagnóstico para Etapa 2 FW BCM4774): `Initial: gps_pwr=0 host_req=0 mcu_req=0 mcu_resp=1 spi_st=0`, `After reset+MCU_REQ=1: gps_pwr=1 host_req=0 mcu_req=1 mcu_resp=1`, `Raw SSI READ(2) reply: 00 00`, `Autobaud[4] w=16 host_req=0 mcu_resp=1 -> 0 bytes`.
+  - Sueño profundo y regresiones acumuladas (`0408` + `0409` + `0410`): pantalla apagada con `kern.herolte_sensors_state: susp=1 mreq=0 err=0`, `Mongoose down, bus low, mif 528, pcie 0x14`, `Big cluster 0%`, Apollo `C2` activo; cargador `0408` activo (`ma=+131 avg=+140 mv=4347 kicks=9 rec=0`), MFC `0409` apagado (`kern.herolte_mfc_power: 0`), Wi-Fi `CONNECTED in 1585 ms`, BT `0 lost, 0 resyncs`.
+
+
 
 
 
