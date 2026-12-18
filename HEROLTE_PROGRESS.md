@@ -899,6 +899,22 @@ Para el 8890 (kernel de Samsung `drivers/video/fbdev/exynos/decon_8890`, GPL; co
   - `ioreg -rn SweetBattery`: `Temperature=3100`, `SweetBatteryTemperatureEstimated=No`, `ExternalConnected=Yes`, `IsCharging=Yes`, `Voltage=4349`, `Amperage=120`, `InstantAmperage=120`.
   - Regresión de bus `HSI2C_1` y sueño profundo `0389–0397`: `autorun --haptics-probe` (`CoreHaptics` + 3× vibración `4095`) completó sin errores `HEROLTE HAPTIC:` ni cortes de cargador/FG; pantalla apagada mantuvo `Mongoose down, bus low, mif 528, pcie 0x14`, `Big cluster 0%` y Apollo `C2` activo; Wi-Fi `CONNECTED in 1579 ms`, BT `0 lost, 0 resyncs`, `SpringBoard`/`backboardd`/`wifip2pd`/`bluetoothd`/`mediaserverd` activos. (Desconexión/reconexión física de cable no ejercitada en prueba autónoma sin manos.)
 
+## 2026-12-19 — hero2lte: decodificador hardware de video Exynos 8890 MFC v10 (`0409`)
+
+- **Parche y usuarios (`xnu/patches/0409-herolte-mfc-v10-decoder.patch`, `gpu/mfc/`, `gpu/eagl/src/heroapp.c`, compilado/enlazado localmente en `artifacts/xnu-0409/kernel.development.herolte` sobre `0408`, `0` instrucciones LSE en kernel, `mfc-test` y `libheromfc.dylib`):**
+  - Nuevo driver `bsd/dev/herolte_mfc.c` + `bsd/sys/herolte_mfc.h` exponiendo `/dev/hakios-mfc` con gestión bajo demanda de `pd-mfc` (`0x105c4180`, guarda de 3 líneas en `herolte_gpu.c` para no apagarlo durante un `open()` activo), configuración de `CMU_TOP`/`CMU_MFC`/`SYSREG_MFC`, bypass de ambos SysMMUs (`0x15200000`/`0x15220000`), pool DMA WC de `128 MiB` en `0xd6000000..0xde000000` (sin cambios de ADT ni boot-args) y carga de `/private/var/herolte/mfc_fw.bin` (`778.268` B).
+- **Verificación en vivo en `hero2lte` (`backup/hero2lte/xnu-boot-0409.img` `18.378.768` B, `sha256 6b446a2d…f918caf`, flasheado sólo en `BOOT` con readback SHA-256 verificado):**
+  - En reposo tras arranque: `kern.herolte_mfc_power: 0` (`pd=0x170000`, `HEROLTE POWER: pd-mfc powered off`).
+  - `/private/var/herolte/bin/mfc-test --selftest` (`rc=0`, **`SELFTEST PASS`**):
+    - `INFO fw=0x45181218 (18-12-18 E) hw=0xa01 pd=0x3000f pool=0xd6000000 (128 MiB)`, `SysMMU v0x60040024/0x60040024 ctrl 0x3/0x3->0`.
+    - **H.264**: `6/6 shown, 6/6 exact ffmpeg CRC in 16.26 ms` (todos los cuadros bit-exactos, `nz_y=25339..25343/25344`, `nz_uv=12671..12672/12672`).
+    - **HEVC**: `6/6 shown, 6/6 exact ffmpeg CRC in 16.01 ms` (`6/6` bit-exactos, `nz_y=25344/25344`, `nz_uv=12672/12672`).
+    - `after close #1 pd-mfc=0x0 (OFF OK)`.
+    - **H.264-reopen**: `6/6 shown, 6/6 exact ffmpeg CRC in 10.24 ms`; `after close #2 pd-mfc=0x0 (OFF OK)`.
+    - Estado final: `kern.herolte_mfc_power: 0`, `kern.herolte_mfc_status: pd=0x170000 active=0 fw=0x45181218 hw=0xa01 opens=2 up=2 down=2 frames=18 errs=0 pool=0xd6000000/128M`.
+  - Regresiones: `SpringBoard`/`backboardd`/`wifip2pd`/`bluetoothd`/`mediaserverd`/`thermalmonitord` activos, `Mongoose cpu 4..7 off`, `pd-mfc`/`pd-cam0` apagados en reposo.
+
+
 
 
 

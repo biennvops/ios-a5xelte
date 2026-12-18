@@ -329,6 +329,12 @@ install(void)
       } else {
          _dyld_register_func_for_add_image(media_image_added);
       }
+      if (access("/dev/hakios-mfc", F_OK) == 0 &&
+          access("/private/var/herolte/lib/libheromfc.dylib", F_OK) == 0 &&
+          access("/private/var/herolte/mfc.off", F_OK) != 0) {
+         void *mfc = dlopen("/private/var/herolte/lib/libheromfc.dylib", RTLD_NOW);
+         herodrm_log("mediaserverd: libheromfc %s", mfc ? "loaded" : dlerror());
+      }
       return;
    }
    if (strcmp(getprogname(), "CollectionsPoster") == 0) {

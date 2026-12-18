@@ -1,0 +1,1282 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index b7047c1..9159818 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -116,6 +116,7 @@ bsd/dev/sweet_sta.c			standard
+ bsd/dev/sweet_net.c			standard
+ bsd/dev/sweet_apple80211.c		standard
+ bsd/dev/herolte_gl.c			standard
++bsd/dev/herolte_mfc.c			standard
+ bsd/dev/a5xelte_keys.c			standard
+ bsd/dev/a5xelte_touch.c			standard
+ bsd/dev/sweet_sample.c			standard
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 705b36e..13e9f56 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -7300,7 +7300,11 @@ hg_bus_thread(__unused void *arg, __unused wait_result_t wr)
+ 				{ "pd-isp0", 0x140u },
+ 				{ "pd-mscl", 0x040u },
+ 			};
++			extern bool herolte_mfc_is_active(void);
+ 			for (unsigned i = 0; i < sizeof(unused) / sizeof(unused[0]); i++) {
++				if (i == 0 && herolte_mfc_is_active()) {
++					continue;
++				}
+ 				uint32_t st = hg_rd(pmu, unused[i].off + 4u);
+ 				if ((st & 0xfu) == 0) {
+ 					continue;
+diff --git a/bsd/dev/herolte_mfc.c b/bsd/dev/herolte_mfc.c
+new file mode 100644
+index 0000000..5b69a6f
+--- /dev/null
++++ b/bsd/dev/herolte_mfc.c
+@@ -0,0 +1,1158 @@
++/*
++ * Exynos 8890 MFC v10 hardware video decoder driver (mfc0@152E0000) for
++ * hero2lte (Galaxy S7 Edge SM-G935K, iOS 16.7.16).
++ *
++ * Exposes /dev/hakios-mfc (sys/herolte_mfc.h), one client at a time:
++ *   - Idle/boot: pd-mfc (PMU 0x105c4180) stays powered off (preserves 0390-0397
++ *     idle power and Apollo C2 residency).
++ *   - open(): powers up pd-mfc, configures CMU_TOP/CMU_MFC/SYSREG_MFC clocks
++ *     and Q-channels, bypasses SysMMUs (0x15200000 / 0x15220000), loads
++ *     mfc_fw.bin into contiguous DMA RAM below 4 GiB (0xd6000000..0xde000000,
++ *     inside the non-secure camera ION region outside all XNU RAM banks and
++ *     well above camera's 0xd0800000..0xd3000000 ring), boots MFC RISC, and
++ *     issues SYS_INIT.
++ *   - ioctl(HAKIOS_MFC_OPEN / HAKIOS_MFC_DECODE / HAKIOS_MFC_INFO): decodes
++ *     H.264 and HEVC Annex B streams into NV12 planes.
++ *   - close(): tears down any active instance, executes clean MFC bus reset,
++ *     and powers pd-mfc back down.
++ */
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/ioccom.h>
++#include <sys/kauth.h>
++#include <sys/proc.h>
++#include <sys/sysctl.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <mach/vm_param.h>
++#include <sys/herolte_mfc.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t notefe_physmap(uint64_t pa, uint64_t len);
++extern boolean_t pmap_valid_page(ppnum_t);
++
++/* Exynos 8890 physical addresses (verified against hero2lte DTB #8 & S5E8890 pwrcal). */
++#define MFC_PA                  0x152E0000ULL
++#define MFC_SIZE                0x10000UL
++#define PMU_PA                  0x105C4000ULL
++#define PMU_SIZE                0x1000UL
++#define PMU_MFC_CONFIG          0x0180u
++#define PMU_MFC_STATUS          0x0184u
++#define PMU_MFC_OPTION          0x0188u
++#define PD_ON                   0xFu
++
++#define CMU_TOP_PA              0x10570000ULL
++#define CMU_TOP_SIZE            0x1000UL
++#define TOP_MFC_PLL_CON0        0x0180u
++#define TOP_MUX_MFC_PLL         0x0210u
++#define TOP_MUX_SCLK_MFC_PLL    0x0230u
++#define TOP_MUX_ACLK_MFC_600    0x027Cu
++#define TOP_DIV_ACLK_MFC_600    0x03DCu
++#define TOP_STAT_ACLK_MFC_600   0x057Cu
++#define TOP_ENABLE_ACLK_MFC_600 0x083Cu
++
++#define CMU_MFC_PA              0x15280000ULL
++#define CMU_MFC_SIZE            0x3000UL
++#define CMU_MFC_MUX_USER        0x0200u
++#define CMU_MFC_DIV_PCLK        0x0400u
++#define CMU_MFC_STAT_MUX        0x0600u
++#define CMU_MFC_CG_VAL_ACLK     0x0800u
++#define CMU_MFC_CG_VAL_PCLK     0x0820u
++#define CMU_MFC_QCH_FIRST       0x2000u
++#define CMU_MFC_QCH_LAST        0x2030u
++#define CMU_MFC_QSTATE_HPM      0x2404u
++#define CMU_MFC_QSTATE_PROMISE  0x2408u
++#define HWACG_QCH_ENABLE        0x000F1001u
++#define HWACG_QSTATE_CLK_EN     0x00000003u
++
++#define SYSREG_MFC_PA           0x152A0000ULL
++#define SYSREG_MFC_SIZE         0x1000UL
++#define SYSREG_MFC_DRCG_EN      0x0200u
++
++#define SYSMMU0_PA              0x15200000ULL
++#define SYSMMU1_PA              0x15220000ULL
++#define SYSMMU_SIZE             0x1000UL
++#define MMU_CTRL                0x0000u
++#define MMU_VERSION             0x0034u
++
++/*
++ * Contiguous DMA pool below 4 GiB: 128 MiB at 0xD6000000..0xDE000000, inside
++ * Samsung's non-secure camera ION reservation (0xD0800000..0xDEC00000).
++ * Outside all XNU RAM banks in herolte-plus-3g-zc.adt, leaving 48 MiB above
++ * camera's 0xD0800000..0xD3000000 ring and 12 MiB guard below XNU bank 5.
++ */
++#define MFC_MEM_PA              0xD6000000ULL
++#define MFC_MEM_SIZE            0x08000000u     /* 128 MiB */
++#define MFC_MEM_END             (MFC_MEM_PA + MFC_MEM_SIZE)
++
++#define FW_CODE_SIZE            (1u << 20)      /* 1 MiB active FW slot at +0x000000 */
++#define DEV_CTX_OFF             0x00100000u     /* 32 KiB device context at +0x100000 */
++#define DEV_CTX_SIZE            0x8000u
++#define FW_CACHE_OFF            0x00110000u     /* 1 MiB pristine FW cache at +0x110000 */
++#define POOL_BASE_OFF           0x00210000u     /* ~125.9 MiB per-instance arena */
++
++#define INST_CTX_SIZE           (2u << 20)      /* 2 MiB for H.264 / HEVC */
++#define CPB_SIZE                (6u << 20)      /* 6 MiB compressed bitstream buffer */
++#define MAX_SLOTS               32u
++#define MFC_ROUND_UP(x, a)      (((x) + (uint32_t)(a) - 1u) & ~((uint32_t)(a) - 1u))
++
++/* MFC v10 SFR offsets (verified against Exynos 8890 regs-mfc-v10.h). */
++#define RISC_ON                 0x0000u
++#define RISC2HOST_INT           0x003Cu
++#define HOST2RISC_INT           0x0044u
++#define RISC_BASE_ADDRESS       0x0054u
++#define MFC_RESET               0x1070u
++#define HOST2RISC_CMD           0x1100u
++#define RISC2HOST_CMD           0x1104u
++#define MFC_BUS_RESET_CTRL      0x7110u
++#define MFC_CLOCK_OFF           0x7120u
++#define MFC_STATE               0x7124u
++
++#define FW_VERSION              0xF000u
++#define INSTANCE_ID             0xF008u
++#define CODEC_TYPE              0xF00Cu
++#define CONTEXT_MEM_ADDR        0xF014u
++#define CONTEXT_MEM_SIZE        0xF018u
++#define PIXEL_FORMAT            0xF020u
++#define MFC_VERSION             0xF028u
++#define DEC_TIMEOUT_VALUE       0xF03Cu
++#define RET_INSTANCE_ID         0xF070u
++#define ERROR_CODE              0xF074u
++#define D_CRC_CTRL              0xF0B0u
++#define D_DEC_OPTIONS           0xF0B4u
++#define D_SEI_ENABLE            0xF0C4u
++#define D_FORCE_PIXEL_VAL       0xF0C8u
++#define D_MIN_NUM_DPB           0xF0F0u
++#define D_MIN_FIRST_PLANE       0xF0F4u
++#define D_MIN_SECOND_PLANE      0xF0F8u
++#define D_MIN_NUM_MV            0xF100u
++#define D_MIN_SCRATCH           0xF108u
++#define D_NUM_DPB               0xF130u
++#define D_NUM_MV                0xF134u
++#define D_FIRST_STRIDE          0xF138u
++#define D_SECOND_STRIDE         0xF13Cu
++#define D_FIRST_SIZE            0xF144u
++#define D_SECOND_SIZE           0xF148u
++#define D_MV_SIZE               0xF150u
++#define D_INIT_OPTIONS          0xF154u
++#define D_FIRST_DPB0            0xF160u
++#define D_SECOND_DPB0           0xF260u
++#define D_MV0                   0xF460u
++#define D_SCRATCH_ADDR          0xF560u
++#define D_SCRATCH_SIZE          0xF564u
++#define D_CPB_ADDR              0xF5B0u
++#define D_CPB_SIZE              0xF5B4u
++#define D_AVAILABLE_UPPER       0xF5B8u
++#define D_AVAILABLE_LOWER       0xF5BCu
++#define D_CPB_OFFSET            0xF5C0u
++#define D_SLICE_IF              0xF5C4u
++#define D_PICTURE_TAG           0xF5C8u
++#define D_STREAM_SIZE           0xF5D0u
++#define D_DYNAMIC_UPPER         0xF5D4u
++#define D_DYNAMIC_LOWER         0xF5D8u
++#define D_DISPLAY_WIDTH         0xF600u
++#define D_DISPLAY_HEIGHT        0xF604u
++#define D_DISPLAY_STATUS        0xF608u
++#define D_DISPLAY_FIRST         0xF60Cu
++#define D_DISPLAY_SECOND        0xF610u
++#define D_DISPLAY_CROP1         0xF61Cu
++#define D_DISPLAY_CROP2         0xF620u
++#define D_DECODED_STATUS        0xF644u
++#define D_DECODED_FIRST         0xF648u
++#define D_DECODED_NAL_SIZE      0xF664u
++#define D_RET_TAG_TOP           0xF674u
++#define D_USED_LOWER            0xF724u
++
++#define H2R_SYS_INIT            1u
++#define H2R_OPEN_INSTANCE       2u
++#define H2R_SEQ_HEADER          3u
++#define H2R_INIT_BUFFERS        4u
++#define H2R_NAL_START           5u
++#define H2R_CLOSE_INSTANCE      6u
++#define H2R_LAST_FRAME          9u
++
++#define R2H_MASK                0x1FFFFu
++#define R2H_SYS_INIT            1u
++#define R2H_OPEN_INSTANCE       2u
++#define R2H_SEQ_DONE            3u
++#define R2H_INIT_BUFFERS        4u
++#define R2H_CLOSE_INSTANCE      6u
++#define R2H_COMPLETE_SEQ        9u
++#define R2H_FW_STATUS           12u
++#define R2H_FRAME_DONE          13u
++#define R2H_FIELD_DONE          14u
++#define R2H_ERR                 32u
++
++#define CODEC_H264              0u
++#define CODEC_HEVC              17u
++
++static LCK_GRP_DECLARE(hm_grp, "herolte_mfc");
++static LCK_MTX_DECLARE(hm_mtx_store, &hm_grp);
++#define hm_mtx (&hm_mtx_store)
++
++static volatile uint8_t *hm_regs;
++static volatile uint8_t *hm_pmu;
++static volatile uint8_t *hm_cmu_top;
++static volatile uint8_t *hm_cmu_mfc;
++static volatile uint8_t *hm_sysreg;
++static volatile uint8_t *hm_mmu0;
++static volatile uint8_t *hm_mmu1;
++static uint8_t *hm_mem;
++static uint32_t hm_fw_bytes;
++
++static int hm_opens;
++static int hm_hw_on;
++static int hm_fw_up;
++static int hm_dead;
++static volatile int hm_active;
++static uint32_t hm_fw_ver;
++static uint32_t hm_mfc_ver;
++static uint32_t hm_last_err;
++static uint64_t hm_stat_opens;
++static uint64_t hm_stat_ups;
++static uint64_t hm_stat_downs;
++static uint64_t hm_stat_frames;
++static uint64_t hm_stat_errs;
++static uint32_t hm_mem_used;
++static char hm_sleep_ev;
++
++static struct {
++	int open;
++	bool buffers;
++	uint32_t codec, inst;
++	uint32_t width, height;
++	uint32_t crop_x, crop_y, crop_w, crop_h;
++	uint32_t stride, rows, plane0, plane1;
++	uint32_t slots, mv_count, mv_size, scratch;
++	uint8_t *cpb, *slot[MAX_SLOTS];
++	uint32_t slot_y[MAX_SLOTS], slot_uv[MAX_SLOTS];
++	uint32_t used, pending;
++	uint32_t mem_mark;
++} hm_inst;
++
++static inline uint32_t
++hm_rd(volatile uint8_t *b, uint32_t off)
++{
++	return *(volatile uint32_t *)(b + off);
++}
++
++static inline void
++hm_wr(volatile uint8_t *b, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(b + off) = v;
++	__builtin_arm_dsb(15);
++}
++
++#define R(off)          hm_rd(hm_regs, (off))
++#define W(off, v)       hm_wr(hm_regs, (off), (v))
++#define PA(p)           ((uint32_t)(MFC_MEM_PA + (uint64_t)((const uint8_t *)(p) - hm_mem)))
++
++static void
++hm_usleep(uint32_t us)
++{
++	uint64_t deadline;
++
++	clock_interval_to_deadline(us, NSEC_PER_USEC, &deadline);
++	(void)assert_wait_deadline(&hm_sleep_ev, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++hm_wait_bits(volatile uint8_t *b, uint32_t off, uint32_t mask, uint32_t want, uint32_t us)
++{
++	for (uint32_t i = 0; i < us; i += 10) {
++		if ((hm_rd(b, off) & mask) == want) {
++			return true;
++		}
++		delay(10);
++	}
++	return (hm_rd(b, off) & mask) == want;
++}
++
++bool herolte_mfc_is_active(void);
++bool
++herolte_mfc_is_active(void)
++{
++	return __atomic_load_n(&hm_active, __ATOMIC_ACQUIRE) != 0;
++}
++
++static uint32_t
++hm_read_file(const char *path, uint8_t *dst, uint32_t max_bytes)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int error = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++	if (error != 0) {
++		return 0;
++	}
++	uint32_t bytes_read = 0;
++	while (bytes_read < max_bytes) {
++		uint32_t chunk = max_bytes - bytes_read;
++		if (chunk > 65536u) {
++			chunk = 65536u;
++		}
++		int resid = 0;
++		error = vn_rdwr(UIO_READ, vp, (caddr_t)(dst + bytes_read), (int)chunk, (off_t)bytes_read,
++		    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (error != 0) {
++			bytes_read = 0;
++			break;
++		}
++		uint32_t got = chunk - (uint32_t)resid;
++		bytes_read += got;
++		if (got == 0 || resid > 0) {
++			break;
++		}
++	}
++	vnode_close(vp, FREAD, ctx);
++	return bytes_read;
++}
++
++static bool
++hm_ensure_pool_and_fw(void)
++{
++	if (hm_mem == NULL) {
++		for (uint64_t a = MFC_MEM_PA; a < MFC_MEM_END; a += 0x1000000ULL) {
++			if (pmap_valid_page((ppnum_t)atop_64(a)) ||
++			    pmap_valid_page((ppnum_t)atop_64(a + 0x1000000ULL - 4096ULL))) {
++				printf("HEROLTE MFC: %#llx..%#llx overlaps XNU RAM at %#llx, refusing\n",
++				    MFC_MEM_PA, MFC_MEM_END, a);
++				return false;
++			}
++		}
++		vm_offset_t va = notefe_physmap(MFC_MEM_PA, MFC_MEM_SIZE);
++		if (va == 0) {
++			printf("HEROLTE MFC: failed to map %u MiB DMA pool at %#llx\n",
++			    MFC_MEM_SIZE >> 20, MFC_MEM_PA);
++			return false;
++		}
++		hm_mem = (uint8_t *)va;
++		*(volatile uint32_t *)(hm_mem + MFC_MEM_SIZE - 4u) = 0x4D464321u;
++		__builtin_arm_dsb(15);
++		if (*(volatile uint32_t *)(hm_mem + MFC_MEM_SIZE - 4u) != 0x4D464321u) {
++			printf("HEROLTE MFC: DMA pool at %#llx failed readback\n", MFC_MEM_PA);
++			hm_mem = NULL;
++			return false;
++		}
++		hm_mem_used = POOL_BASE_OFF;
++	}
++	if (hm_fw_bytes == 0) {
++		static const char *const fw_paths[] = {
++			"/private/var/herolte/mfc_fw.bin",
++			"/vendor/firmware/mfc_fw.bin",
++		};
++		uint8_t *cache = hm_mem + FW_CACHE_OFF;
++		for (unsigned i = 0; i < sizeof(fw_paths) / sizeof(fw_paths[0]); i++) {
++			uint32_t n = hm_read_file(fw_paths[i], cache, FW_CODE_SIZE);
++			if (n >= 65536u && n <= FW_CODE_SIZE) {
++				hm_fw_bytes = n;
++				__builtin_arm_dsb(15);
++				printf("HEROLTE MFC: cached %s (%u bytes) at %#llx\n",
++				    fw_paths[i], hm_fw_bytes, MFC_MEM_PA + FW_CACHE_OFF);
++				break;
++			}
++		}
++		if (hm_fw_bytes == 0) {
++			printf("HEROLTE MFC: mfc_fw.bin not found in /private/var/herolte/ or /vendor/firmware/\n");
++			return false;
++		}
++	}
++	return true;
++}
++
++static void *
++hm_alloc(uint32_t bytes)
++{
++	if (hm_mem == NULL || bytes == 0) {
++		return NULL;
++	}
++	uint32_t at = MFC_ROUND_UP(hm_mem_used, 4096u);
++	if ((uint64_t)at + bytes > MFC_MEM_SIZE) {
++		return NULL;
++	}
++	hm_mem_used = at + bytes;
++	return hm_mem + at;
++}
++
++static uint32_t
++hm_wait_answer(uint32_t ms)
++{
++	uint64_t deadline;
++
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	for (uint32_t i = 0;; i++) {
++		if (R(RISC2HOST_INT) != 0) {
++			uint32_t answer = R(RISC2HOST_CMD) & R2H_MASK;
++			hm_last_err = R(ERROR_CODE);
++			W(RISC2HOST_CMD, 0);
++			W(RISC2HOST_INT, 0);
++			return answer;
++		}
++		if (mach_absolute_time() >= deadline) {
++			return 0;
++		}
++		if (i < 100u) {
++			delay(20);
++		} else {
++			hm_usleep(500);
++		}
++	}
++}
++
++static void
++hm_command(uint32_t cmd)
++{
++	W(RISC2HOST_CMD, 0);
++	W(HOST2RISC_CMD, cmd);
++	W(HOST2RISC_INT, 1);
++}
++
++static int
++hm_expect(uint32_t cmd, uint32_t want, const char *what)
++{
++	hm_command(cmd);
++	uint32_t ans = hm_wait_answer(2000);
++	if (ans != want) {
++		printf("HEROLTE MFC: %s failed (got %u, want %u, err %#x)\n",
++		    what, ans, want, hm_last_err);
++		hm_stat_errs++;
++		if (ans == 0) {
++			hm_dead = 1;
++		}
++		return EIO;
++	}
++	return 0;
++}
++
++static bool
++hm_power_up_locked(void)
++{
++	if (hm_hw_on && hm_fw_up && !hm_dead) {
++		return true;
++	}
++	if (!hm_pmu || !hm_cmu_top || !hm_cmu_mfc || !hm_sysreg || !hm_mmu0 || !hm_mmu1 || !hm_regs) {
++		printf("HEROLTE MFC: MMIO regions not mapped\n");
++		return false;
++	}
++	if (!hm_ensure_pool_and_fw()) {
++		return false;
++	}
++
++	/* Ensure CMU_TOP ACLK_MFC_600 clock is enabled and sourced from a running PLL. */
++	uint32_t pll0 = hm_rd(hm_cmu_top, TOP_MFC_PLL_CON0);
++	uint32_t tmux = hm_rd(hm_cmu_top, TOP_MUX_ACLK_MFC_600);
++	if (((tmux >> 12) & 7u) == 4u && (pll0 & (1u << 31)) == 0) {
++		/* MFC_PLL is off: switch ACLK_MFC_600 parent to BUS0_PLL (always active). */
++		tmux = (tmux & ~(7u << 12)) | (1u << 21);
++		hm_wr(hm_cmu_top, TOP_MUX_ACLK_MFC_600, tmux);
++		(void)hm_wait_bits(hm_cmu_top, TOP_STAT_ACLK_MFC_600, 7u << 12, 0, 1000);
++	} else {
++		hm_wr(hm_cmu_top, TOP_MUX_ACLK_MFC_600, tmux | (1u << 21));
++	}
++	hm_wr(hm_cmu_top, TOP_ENABLE_ACLK_MFC_600, hm_rd(hm_cmu_top, TOP_ENABLE_ACLK_MFC_600) | 1u);
++	delay(10);
++
++	/* Power on pd-mfc (S5E8890-pmu.c: mfc_config + PMU_MFC_CONFIG = 0xF). */
++	if ((hm_rd(hm_pmu, PMU_MFC_STATUS) & PD_ON) != PD_ON) {
++		hm_wr(hm_pmu, PMU_MFC_OPTION, 0x2u);
++		hm_wr(hm_pmu, PMU_MFC_CONFIG, PD_ON);
++		if (!hm_wait_bits(hm_pmu, PMU_MFC_STATUS, PD_ON, PD_ON, 20000)) {
++			printf("HEROLTE MFC: pd-mfc power-on timed out (status %#x)\n",
++			    hm_rd(hm_pmu, PMU_MFC_STATUS));
++			return false;
++		}
++	}
++
++	/* Restore CMU_MFC / SYSREG_MFC post-power-on state (mfc_post(1) + pxmxdx_mfc_grp). */
++	hm_wr(hm_sysreg, SYSREG_MFC_DRCG_EN, 0x7u);
++	hm_wr(hm_cmu_mfc, CMU_MFC_DIV_PCLK, (hm_rd(hm_cmu_mfc, CMU_MFC_DIV_PCLK) & ~3u) | 3u);
++	(void)hm_wait_bits(hm_cmu_mfc, CMU_MFC_DIV_PCLK, 1u << 25, 0, 1000);
++	hm_wr(hm_cmu_mfc, CMU_MFC_MUX_USER, hm_rd(hm_cmu_mfc, CMU_MFC_MUX_USER) | (1u << 12) | (1u << 21));
++	(void)hm_wait_bits(hm_cmu_mfc, CMU_MFC_STAT_MUX, 3u << 12, 2u << 12, 1000);
++
++	static const uint32_t cg_man_offs[] = {
++		0x1800u, 0x1804u, 0x1808u, 0x1820u, 0x1824u, 0x1828u, 0x182Cu, 0x1840u
++	};
++	for (unsigned i = 0; i < sizeof(cg_man_offs) / sizeof(cg_man_offs[0]); i++) {
++		hm_wr(hm_cmu_mfc, cg_man_offs[i], 0u);
++	}
++	hm_wr(hm_cmu_mfc, CMU_MFC_CG_VAL_ACLK, 0xFFu);
++	hm_wr(hm_cmu_mfc, CMU_MFC_CG_VAL_PCLK, 0x3FFu);
++	for (uint32_t q = CMU_MFC_QCH_FIRST; q <= CMU_MFC_QCH_LAST; q += 4u) {
++		hm_wr(hm_cmu_mfc, q, HWACG_QCH_ENABLE);
++	}
++	hm_wr(hm_cmu_mfc, CMU_MFC_QSTATE_HPM, HWACG_QSTATE_CLK_EN);
++	hm_wr(hm_cmu_mfc, CMU_MFC_QSTATE_PROMISE, HWACG_QSTATE_CLK_EN);
++	delay(50);
++
++	/* Bypass both MFC SysMMUs so MFC accesses 32-bit physical addresses directly. */
++	uint32_t m0_before = hm_rd(hm_mmu0, MMU_CTRL);
++	uint32_t m1_before = hm_rd(hm_mmu1, MMU_CTRL);
++	hm_wr(hm_mmu0, MMU_CTRL, 0u);
++	hm_wr(hm_mmu1, MMU_CTRL, 0u);
++	hm_hw_on = 1;
++	hm_stat_ups++;
++
++	/* Copy fresh firmware from pristine cache to active FW slot and clear dev_ctx. */
++	memcpy(hm_mem, hm_mem + FW_CACHE_OFF, hm_fw_bytes);
++	if (hm_fw_bytes < FW_CODE_SIZE) {
++		bzero(hm_mem + hm_fw_bytes, FW_CODE_SIZE - hm_fw_bytes);
++	}
++	bzero(hm_mem + DEV_CTX_OFF, DEV_CTX_SIZE);
++	__builtin_arm_dsb(15);
++
++	/* MFC v10 cold reset and RISC boot sequence (s5p_mfc_ctrl.c). */
++	W(RISC2HOST_CMD, 0);
++	W(HOST2RISC_CMD, 0);
++	W(FW_VERSION, 0);
++	for (uint32_t i = 0; i < 1024u; i++) {
++		W(0xF000u + i * 4u, 0);
++	}
++	W(MFC_BUS_RESET_CTRL, R(MFC_BUS_RESET_CTRL) & ~1u);
++	W(MFC_RESET, 0x1FFFu);
++	delay(10);
++	W(MFC_RESET, 0);
++
++	W(RISC_BASE_ADDRESS, (uint32_t)MFC_MEM_PA);
++	W(RISC2HOST_CMD, 0);
++	W(RISC2HOST_INT, 0);
++	W(RISC_ON, 1u);
++	W(MFC_CLOCK_OFF, 0u);
++
++	uint32_t ans = hm_wait_answer(2000);
++	if (ans != R2H_FW_STATUS) {
++		printf("HEROLTE MFC: RISC boot failed (ans=%u err=%#x risc_on=%#x mmu=%#x/%#x->%#x/%#x top=%#x/%#x/%#x cmu_mux=%#x)\n",
++		    ans, hm_last_err, R(RISC_ON), m0_before, m1_before,
++		    hm_rd(hm_mmu0, MMU_CTRL), hm_rd(hm_mmu1, MMU_CTRL),
++		    hm_rd(hm_cmu_top, TOP_MUX_ACLK_MFC_600), hm_rd(hm_cmu_top, TOP_DIV_ACLK_MFC_600),
++		    hm_rd(hm_cmu_top, TOP_ENABLE_ACLK_MFC_600), hm_rd(hm_cmu_mfc, CMU_MFC_MUX_USER));
++		hm_dead = 1;
++		hm_stat_errs++;
++		return false;
++	}
++
++	W(CONTEXT_MEM_ADDR, (uint32_t)(MFC_MEM_PA + DEV_CTX_OFF));
++	W(CONTEXT_MEM_SIZE, DEV_CTX_SIZE);
++	if (hm_expect(H2R_SYS_INIT, R2H_SYS_INIT, "SYS_INIT") != 0) {
++		hm_dead = 1;
++		return false;
++	}
++
++	hm_fw_ver = R(FW_VERSION);
++	hm_mfc_ver = R(MFC_VERSION);
++	hm_fw_up = 1;
++	hm_dead = 0;
++	hm_mem_used = POOL_BASE_OFF;
++
++	if (hm_stat_ups <= 3u) {
++		uint8_t kind = (uint8_t)((hm_fw_ver >> 24) & 0xFFu);
++		if (kind != 'D' && kind != 'E') {
++			kind = 'N';
++		}
++		printf("HEROLTE MFC: up (FW %02x-%02x-%02x %c, HW %#x, SysMMU v%#x/%#x ctrl %#x/%#x->0, top mux %#x div %#x)\n",
++		    (hm_fw_ver >> 16) & 0xFFu, (hm_fw_ver >> 8) & 0xFFu, hm_fw_ver & 0xFFu, kind,
++		    hm_mfc_ver, hm_rd(hm_mmu0, MMU_VERSION), hm_rd(hm_mmu1, MMU_VERSION),
++		    m0_before, m1_before, hm_rd(hm_cmu_top, TOP_MUX_ACLK_MFC_600),
++		    hm_rd(hm_cmu_top, TOP_DIV_ACLK_MFC_600));
++	}
++	return true;
++}
++
++static void
++hm_power_down_locked(void)
++{
++	if (!hm_pmu) {
++		return;
++	}
++	if (hm_hw_on && (hm_rd(hm_pmu, PMU_MFC_STATUS) & PD_ON) == PD_ON) {
++		if (hm_regs) {
++			W(MFC_CLOCK_OFF, 1u);
++			W(MFC_BUS_RESET_CTRL, 1u);
++			(void)hm_wait_bits(hm_regs, MFC_BUS_RESET_CTRL, 0x2u, 0x2u, 50000);
++			W(RISC_ON, 0u);
++		}
++		/* mfc_prev(0) from S5E8890-pmu.c before cutting pd-mfc. */
++		if (hm_cmu_mfc) {
++			for (uint32_t q = CMU_MFC_QCH_FIRST; q <= CMU_MFC_QCH_LAST; q += 4u) {
++				hm_wr(hm_cmu_mfc, q, hm_rd(hm_cmu_mfc, q) | 1u);
++			}
++		}
++		hm_wr(hm_pmu, PMU_MFC_OPTION, 0x2u);
++		hm_wr(hm_pmu, PMU_MFC_CONFIG, 0u);
++		bool off = hm_wait_bits(hm_pmu, PMU_MFC_STATUS, PD_ON, 0u, 20000);
++		if (!off) {
++			printf("HEROLTE MFC: pd-mfc did not power off cleanly (status %#x)\n",
++			    hm_rd(hm_pmu, PMU_MFC_STATUS));
++		} else if (hm_stat_downs < 3u) {
++			printf("HEROLTE MFC: pd-mfc powered off (status %#x)\n",
++			    hm_rd(hm_pmu, PMU_MFC_STATUS));
++		}
++		hm_stat_downs++;
++	}
++	hm_hw_on = 0;
++	hm_fw_up = 0;
++	hm_dead = 0;
++	hm_mem_used = POOL_BASE_OFF;
++}
++
++/* Instance management. */
++
++static void
++hm_give_stream(uint32_t bytes, uint32_t offset)
++{
++	W(D_STREAM_SIZE, bytes);
++	W(D_CPB_ADDR, PA(hm_inst.cpb));
++	W(D_CPB_SIZE, CPB_SIZE);
++	W(D_CPB_OFFSET, offset);
++}
++
++static void
++hm_inst_close(void)
++{
++	if (!hm_inst.open) {
++		return;
++	}
++	if (hm_fw_up && !hm_dead) {
++		W(INSTANCE_ID, hm_inst.inst);
++		(void)hm_expect(H2R_CLOSE_INSTANCE, R2H_CLOSE_INSTANCE, "CLOSE_INSTANCE");
++	}
++	hm_inst.open = 0;
++	hm_inst.buffers = false;
++	hm_mem_used = hm_inst.mem_mark ? hm_inst.mem_mark : POOL_BASE_OFF;
++}
++
++static int
++hm_inst_open(uint32_t codec)
++{
++	hm_inst.mem_mark = hm_mem_used;
++	uint8_t *ctx = hm_alloc(INST_CTX_SIZE);
++	hm_inst.cpb = hm_alloc(CPB_SIZE);
++	if (ctx == NULL || hm_inst.cpb == NULL) {
++		hm_mem_used = hm_inst.mem_mark;
++		return ENOMEM;
++	}
++	bzero(ctx, INST_CTX_SIZE);
++	__builtin_arm_dsb(15);
++
++	W(CODEC_TYPE, codec);
++	W(CONTEXT_MEM_ADDR, PA(ctx));
++	W(CONTEXT_MEM_SIZE, INST_CTX_SIZE);
++	W(D_CRC_CTRL, 0u);
++	int err = hm_expect(H2R_OPEN_INSTANCE, R2H_OPEN_INSTANCE, "OPEN_INSTANCE");
++	if (err != 0) {
++		hm_mem_used = hm_inst.mem_mark;
++		return err;
++	}
++	hm_inst.inst = R(RET_INSTANCE_ID);
++	hm_inst.codec = codec;
++	hm_inst.open = 1;
++	hm_inst.buffers = false;
++	hm_inst.used = 0;
++	hm_inst.pending = 0;
++	return 0;
++}
++
++static int
++hm_inst_header(uint32_t bytes)
++{
++	/* Exynos 8890 MFC v10 options: conceal mode 3 + parse all including PPS (bit 15). */
++	W(D_DEC_OPTIONS, (0x3u << 8) | (1u << 15));
++	W(D_FORCE_PIXEL_VAL, 0x800080u);
++	W(PIXEL_FORMAT, 0u);            /* NV12 linear */
++	W(D_SEI_ENABLE, 0u);
++	hm_give_stream(bytes, 0u);
++	W(INSTANCE_ID, hm_inst.inst);
++
++	int err = hm_expect(H2R_SEQ_HEADER, R2H_SEQ_DONE, "SEQ_HEADER");
++	if (err != 0) {
++		return err;
++	}
++
++	uint32_t w = R(D_DISPLAY_WIDTH);
++	uint32_t h = R(D_DISPLAY_HEIGHT);
++	if (w == 0 || h == 0 || w > 4096u || h > 4096u) {
++		printf("HEROLTE MFC: invalid header size %ux%u (err %#x)\n", w, h, hm_last_err);
++		return EINVAL;
++	}
++	uint32_t c1 = R(D_DISPLAY_CROP1);
++	uint32_t c2 = R(D_DISPLAY_CROP2);
++	uint32_t cl = c1 & 0xFFFFu, cr = c1 >> 16;
++	uint32_t ct = c2 & 0xFFFFu, cb = c2 >> 16;
++	if (cl + cr >= w || ct + cb >= h) {
++		printf("HEROLTE MFC: invalid crop (%u,%u,%u,%u) for %ux%u\n", cl, cr, ct, cb, w, h);
++		return EINVAL;
++	}
++
++	uint32_t min0 = R(D_MIN_FIRST_PLANE);
++	uint32_t min1 = R(D_MIN_SECOND_PLANE);
++	uint32_t min_scratch = R(D_MIN_SCRATCH);
++	uint32_t mv_cnt = R(D_MIN_NUM_MV);
++	uint32_t min_dpb = R(D_MIN_NUM_DPB);
++	if (min0 > (64u << 20) || min1 > (64u << 20) || min_scratch > (64u << 20) ||
++	    mv_cnt > (D_SCRATCH_ADDR - D_MV0) / 4u) {
++		printf("HEROLTE MFC: implausible buffer requirements (p0=%u p1=%u scr=%u mv=%u)\n",
++		    min0, min1, min_scratch, mv_cnt);
++		return EINVAL;
++	}
++
++	hm_inst.width = w;
++	hm_inst.height = h;
++	hm_inst.crop_x = cl;
++	hm_inst.crop_y = ct;
++	hm_inst.crop_w = w - cl - cr;
++	hm_inst.crop_h = h - ct - cb;
++
++	hm_inst.stride = MFC_ROUND_UP(w, 16u);
++	uint32_t rows = MFC_ROUND_UP(h, 16u);
++	uint32_t p0 = hm_inst.stride * ((hm_inst.codec == CODEC_H264) ? MFC_ROUND_UP(rows, 32u) : rows) + 256u;
++	uint32_t p1 = hm_inst.stride * (rows / 2u + 16u) + 256u;
++	hm_inst.plane0 = MFC_ROUND_UP(MAX(p0, min0), 256u);
++	hm_inst.plane1 = MFC_ROUND_UP(MAX(p1, min1), 256u);
++	hm_inst.rows = MAX((hm_inst.plane0 + hm_inst.stride - 1u) / hm_inst.stride,
++	    2u * ((hm_inst.plane1 + hm_inst.stride - 1u) / hm_inst.stride));
++
++	hm_inst.scratch = MFC_ROUND_UP(min_scratch, 256u);
++	hm_inst.mv_count = mv_cnt;
++	if (hm_inst.codec == CODEC_HEVC) {
++		hm_inst.mv_size = (((w + 63u) / 64u) * ((h + 63u) / 64u)) * 256u + 512u;
++	} else {
++		hm_inst.mv_size = ((w + 15u) / 16u) * ((((h + 15u) / 16u + 1u) / 2u) * 2u) * 64u + 1024u;
++	}
++	hm_inst.mv_size = MFC_ROUND_UP(hm_inst.mv_size, 32u);
++
++	hm_inst.slots = min_dpb + 3u;
++	if (hm_inst.slots > MAX_SLOTS) {
++		hm_inst.slots = MAX_SLOTS;
++	}
++	return 0;
++}
++
++static int
++hm_inst_buffers(void)
++{
++	uint32_t codec_bytes = hm_inst.scratch + hm_inst.mv_count * hm_inst.mv_size;
++	uint8_t *codec = codec_bytes ? hm_alloc(codec_bytes) : NULL;
++	if (codec_bytes && codec == NULL) {
++		return ENOMEM;
++	}
++	if (codec) {
++		bzero(codec, codec_bytes);
++	}
++	uint32_t min_dpb = R(D_MIN_NUM_DPB);
++	for (uint32_t i = 0; i < hm_inst.slots; i++) {
++		hm_inst.slot[i] = hm_alloc(hm_inst.plane0 + hm_inst.plane1);
++		if (hm_inst.slot[i] == NULL) {
++			if (i <= min_dpb) {
++				printf("HEROLTE MFC: OOM for DPBs (%u of %u, %u+%u B)\n",
++				    i, hm_inst.slots, hm_inst.plane0, hm_inst.plane1);
++				return ENOMEM;
++			}
++			hm_inst.slots = i;
++			break;
++		}
++		bzero(hm_inst.slot[i], hm_inst.plane0 + hm_inst.plane1);
++	}
++	__builtin_arm_dsb(15);
++
++	W(D_NUM_DPB, hm_inst.slots);
++	W(D_FIRST_SIZE, hm_inst.plane0);
++	W(D_SECOND_SIZE, hm_inst.plane1);
++	W(D_SCRATCH_ADDR, codec ? PA(codec) : 0u);
++	W(D_SCRATCH_SIZE, hm_inst.scratch);
++	W(D_MV_SIZE, hm_inst.mv_size);
++	W(D_INIT_OPTIONS, 1u << 3);     /* bit 3: dynamic DPB */
++	W(D_FIRST_STRIDE, hm_inst.stride);
++	W(D_SECOND_STRIDE, hm_inst.stride);
++	W(D_NUM_MV, hm_inst.mv_count);
++	uint32_t at = (codec ? PA(codec) : 0u) + hm_inst.scratch;
++	for (uint32_t i = 0; i < hm_inst.mv_count; i++, at += hm_inst.mv_size) {
++		W(D_MV0 + 4u * i, at);
++	}
++	W(PIXEL_FORMAT, 0u);
++	W(INSTANCE_ID, hm_inst.inst);
++
++	int err = hm_expect(H2R_INIT_BUFFERS, R2H_INIT_BUFFERS, "INIT_BUFFERS");
++	if (err != 0) {
++		return err;
++	}
++	hm_inst.buffers = true;
++	hm_inst.used = 0;
++	hm_inst.pending = 0;
++	return 0;
++}
++
++struct hm_result {
++	bool shown, finished;
++	int slot, shown_slot;
++	uint8_t *y, *uv;
++	uint32_t tag, status;
++};
++
++static int
++hm_inst_frame(uint32_t bytes, uint32_t tag, bool last, struct hm_result *r)
++{
++	bzero(r, sizeof(*r));
++	r->slot = r->shown_slot = -1;
++
++	uint32_t slot;
++	for (slot = 0; slot < hm_inst.slots && ((hm_inst.used | hm_inst.pending) & (1u << slot)); slot++) {
++	}
++	if (slot == hm_inst.slots) {
++		hm_inst.pending = 0;
++		for (slot = 0; slot < hm_inst.slots && (hm_inst.used & (1u << slot)); slot++) {
++		}
++		if (slot == hm_inst.slots) {
++			return ENOSPC;
++		}
++	}
++
++	uint32_t y_pa = PA(hm_inst.slot[slot]);
++	uint32_t uv_pa = PA(hm_inst.slot[slot] + hm_inst.plane0);
++	hm_inst.slot_y[slot] = y_pa;
++	hm_inst.slot_uv[slot] = uv_pa;
++	r->slot = (int)slot;
++
++	W(D_FIRST_SIZE, hm_inst.plane0);
++	W(D_SECOND_SIZE, hm_inst.plane1);
++	W(D_FIRST_DPB0 + 4u * slot, y_pa);
++	W(D_SECOND_DPB0 + 4u * slot, uv_pa);
++	W(D_DYNAMIC_LOWER, 1u << slot);
++	W(D_DYNAMIC_UPPER, 0u);
++	W(D_AVAILABLE_LOWER, hm_inst.used | (1u << slot));
++	W(D_AVAILABLE_UPPER, 0u);
++	W(D_SLICE_IF, 0u);
++	W(DEC_TIMEOUT_VALUE, 200000000u);
++	W(D_PICTURE_TAG, tag);
++	hm_give_stream(bytes, 0u);
++	W(INSTANCE_ID, hm_inst.inst);
++
++	hm_command(last ? H2R_LAST_FRAME : H2R_NAL_START);
++	uint32_t ans = hm_wait_answer(2000);
++	if (ans == 0) {
++		printf("HEROLTE MFC: decode timeout (bytes=%u last=%d)\n", bytes, last);
++		hm_dead = 1;
++		hm_stat_errs++;
++		return EIO;
++	}
++	if (ans == R2H_COMPLETE_SEQ) {
++		r->finished = true;
++		return 0;
++	}
++	if (ans != R2H_FRAME_DONE && ans != R2H_FIELD_DONE) {
++		printf("HEROLTE MFC: decode error (ans=%u err=%#x)\n", ans, hm_last_err);
++		hm_stat_errs++;
++		return (ans == R2H_ERR) ? EBADMSG : EIO;
++	}
++
++	hm_inst.used = R(D_USED_LOWER);
++	r->status = R(D_DISPLAY_STATUS);
++	uint32_t dec_st = R(D_DECODED_STATUS) & 7u;
++	uint32_t dec_y = R(D_DECODED_FIRST);
++	if (dec_st == 0u || dec_st == 1u) {
++		for (uint32_t i = 0; i < hm_inst.slots; i++) {
++			if (hm_inst.slot_y[i] == dec_y) {
++				hm_inst.pending |= 1u << i;
++				break;
++			}
++		}
++	}
++	if ((r->status >> 4) & 3u) {
++		return ESTALE;
++	}
++
++	r->tag = R(D_RET_TAG_TOP);
++	if ((r->status & 7u) == 1u || (r->status & 7u) == 2u) {
++		uint32_t dy = R(D_DISPLAY_FIRST);
++		uint32_t duv = R(D_DISPLAY_SECOND);
++		if (dy < MFC_MEM_PA || dy >= MFC_MEM_END || duv < MFC_MEM_PA || duv >= MFC_MEM_END) {
++			return EIO;
++		}
++		for (uint32_t i = 0; i < hm_inst.slots; i++) {
++			if (hm_inst.slot_y[i] == dy) {
++				hm_inst.pending &= ~(1u << i);
++				r->shown_slot = (int)i;
++				break;
++			}
++		}
++		if (r->shown_slot < 0 || hm_inst.slot_uv[r->shown_slot] != duv) {
++			return EIO;
++		}
++		r->y = hm_mem + (dy - MFC_MEM_PA);
++		r->uv = hm_mem + (duv - MFC_MEM_PA);
++		r->shown = true;
++		hm_stat_frames++;
++	}
++	return 0;
++}
++
++static int
++hm_frame_out(const struct hm_result *r, struct hakios_mfc_decode *d)
++{
++	uint32_t w = hm_inst.crop_w;
++	uint32_t h = hm_inst.crop_h;
++	uint32_t rw = d->room_width ? d->room_width : d->y_stride;
++	uint32_t rh = d->room_height ? d->room_height : h;
++
++	if (d->y == 0 || d->uv == 0 || d->y_stride < w || d->uv_stride < w) {
++		return EINVAL;
++	}
++	if (w > rw || h > rh) {
++		return ERANGE;
++	}
++	int err = 0;
++	for (uint32_t i = 0; i < h && err == 0; i++) {
++		err = copyout(r->y + (i + hm_inst.crop_y) * hm_inst.stride + hm_inst.crop_x,
++		    (user_addr_t)d->y + (uint64_t)i * d->y_stride, w);
++	}
++	for (uint32_t i = 0; i < h / 2u && err == 0; i++) {
++		err = copyout(r->uv + (i + hm_inst.crop_y / 2u) * hm_inst.stride + (hm_inst.crop_x & ~1u),
++		    (user_addr_t)d->uv + (uint64_t)i * d->uv_stride, w);
++	}
++	return err;
++}
++
++/* cdevsw entry points. */
++
++static int
++hm_open(dev_t dev __unused, int flags __unused, int type __unused, proc_t p __unused)
++{
++	int err = 0;
++
++	lck_mtx_lock(hm_mtx);
++	if (hm_opens != 0) {
++		err = EBUSY;
++	} else {
++		__atomic_store_n(&hm_active, 1, __ATOMIC_RELEASE);
++		if (!hm_power_up_locked()) {
++			hm_power_down_locked();
++			__atomic_store_n(&hm_active, 0, __ATOMIC_RELEASE);
++			err = (hm_fw_bytes == 0) ? ENOENT : EIO;
++		} else {
++			hm_opens = 1;
++			hm_stat_opens++;
++		}
++	}
++	lck_mtx_unlock(hm_mtx);
++	return err;
++}
++
++static int
++hm_close(dev_t dev __unused, int flags __unused, int type __unused, proc_t p __unused)
++{
++	lck_mtx_lock(hm_mtx);
++	hm_inst_close();
++	hm_power_down_locked();
++	hm_opens = 0;
++	__atomic_store_n(&hm_active, 0, __ATOMIC_RELEASE);
++	lck_mtx_unlock(hm_mtx);
++	return 0;
++}
++
++static int
++hm_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flag __unused, proc_t p __unused)
++{
++	int err = 0;
++
++	lck_mtx_lock(hm_mtx);
++	if (hm_dead || !hm_fw_up) {
++		lck_mtx_unlock(hm_mtx);
++		return EIO;
++	}
++	switch (cmd) {
++	case HAKIOS_MFC_INFO: {
++		struct hakios_mfc_info *info = (struct hakios_mfc_info *)(void *)data;
++		info->fw_version = hm_fw_ver;
++		info->mfc_version = hm_mfc_ver;
++		info->pd_status = hm_pmu ? hm_rd(hm_pmu, PMU_MFC_STATUS) : 0u;
++		info->pool_size = MFC_MEM_SIZE;
++		info->pool_pa = MFC_MEM_PA;
++		info->frames_decoded = hm_stat_frames;
++		break;
++	}
++	case HAKIOS_MFC_OPEN: {
++		struct hakios_mfc_open *o = (struct hakios_mfc_open *)(void *)data;
++		hm_inst_close();
++		if (hm_dead) {
++			err = EIO;
++			break;
++		}
++		if (o->codec != HAKIOS_MFC_H264 && o->codec != HAKIOS_MFC_HEVC) {
++			err = ENOTSUP;
++			break;
++		}
++		err = hm_inst_open(o->codec == HAKIOS_MFC_H264 ? CODEC_H264 : CODEC_HEVC);
++		if (err != 0) {
++			break;
++		}
++		if (o->header_bytes == 0 || o->header_bytes > CPB_SIZE - 1024u) {
++			hm_inst_close();
++			err = EINVAL;
++			break;
++		}
++		err = copyin((user_addr_t)o->header, hm_inst.cpb, o->header_bytes);
++		if (err != 0) {
++			hm_inst_close();
++			break;
++		}
++		__builtin_arm_dsb(15);
++		err = hm_inst_header(o->header_bytes);
++		if (err != 0) {
++			hm_inst_close();
++			break;
++		}
++		err = hm_inst_buffers();
++		if (err != 0) {
++			hm_inst_close();
++			break;
++		}
++		o->width = hm_inst.crop_w;
++		o->height = hm_inst.crop_h;
++		o->flags = 0u;
++		o->stride = hm_inst.stride;
++		o->rows = hm_inst.rows;
++		break;
++	}
++	case HAKIOS_MFC_DECODE: {
++		struct hakios_mfc_decode *d = (struct hakios_mfc_decode *)(void *)data;
++		struct hm_result r;
++
++		if (!hm_inst.open || !hm_inst.buffers) {
++			err = ENXIO;
++			break;
++		}
++		d->shown = 0;
++		d->finished = 0;
++		if (d->bytes > CPB_SIZE - 1024u) {
++			err = EFBIG;
++			break;
++		}
++		if (d->bytes != 0) {
++			err = copyin((user_addr_t)d->stream, hm_inst.cpb, d->bytes);
++			if (err != 0) {
++				break;
++			}
++			__builtin_arm_dsb(15);
++		}
++		err = hm_inst_frame(d->bytes, d->tag, d->bytes == 0, &r);
++		if (err != 0) {
++			break;
++		}
++		d->finished = r.finished ? 1u : 0u;
++		d->slot = r.slot;
++		d->shown_slot = r.shown_slot;
++		d->used = hm_inst.used | hm_inst.pending;
++		if (r.shown) {
++			d->shown = 1u;
++			d->shown_tag = r.tag;
++			d->width = hm_inst.crop_w;
++			d->height = hm_inst.crop_h;
++			err = hm_frame_out(&r, d);
++		}
++		break;
++	}
++	default:
++		err = ENOTTY;
++		break;
++	}
++	lck_mtx_unlock(hm_mtx);
++	return err;
++}
++
++static const struct cdevsw hm_cdevsw = {
++	.d_open = hm_open,
++	.d_close = hm_close,
++	.d_read = eno_rdwrt,
++	.d_write = eno_rdwrt,
++	.d_ioctl = hm_ioctl,
++	.d_stop = eno_stop,
++	.d_reset = eno_reset,
++	.d_ttys = NULL,
++	.d_select = eno_select,
++	.d_mmap = eno_mmap,
++	.d_strategy = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type = 0,
++};
++
++/* Read-only sysctls (never touch MFC registers while pd-mfc is powered off). */
++
++static int
++hm_sysctl_power SYSCTL_HANDLER_ARGS
++{
++	(void)oidp;
++	(void)arg1;
++	(void)arg2;
++	uint32_t v = hm_pmu ? (hm_rd(hm_pmu, PMU_MFC_STATUS) & PD_ON) : 0u;
++	return SYSCTL_OUT(req, &v, sizeof(v));
++}
++
++static int
++hm_sysctl_status SYSCTL_HANDLER_ARGS
++{
++	(void)oidp;
++	(void)arg1;
++	(void)arg2;
++	char buf[192];
++	uint32_t pd = hm_pmu ? hm_rd(hm_pmu, PMU_MFC_STATUS) : 0u;
++	snprintf(buf, sizeof(buf),
++	    "pd=%#x active=%d fw=%#x hw=%#x opens=%llu up=%llu down=%llu frames=%llu errs=%llu pool=%#llx/%uM",
++	    pd, __atomic_load_n(&hm_active, __ATOMIC_ACQUIRE), hm_fw_ver, hm_mfc_ver,
++	    hm_stat_opens, hm_stat_ups, hm_stat_downs, hm_stat_frames, hm_stat_errs,
++	    MFC_MEM_PA, MFC_MEM_SIZE >> 20);
++	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, herolte_mfc_power, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, hm_sysctl_power, "IU", "Exynos 8890 pd-mfc PMU status low nibble (0=off, 0xf=on)");
++SYSCTL_PROC(_kern, OID_AUTO, herolte_mfc_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, hm_sysctl_status, "A", "Exynos 8890 MFC driver telemetry");
++
++void herolte_mfc_init(void);
++void
++herolte_mfc_init(void)
++{
++	uint32_t enabled = 1u;
++
++	PE_parse_boot_argn("heromfc", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("HEROLTE MFC: disabled (heromfc=0)\n");
++		return;
++	}
++	hm_pmu = (volatile uint8_t *)ml_io_map(PMU_PA, PMU_SIZE);
++	hm_cmu_top = (volatile uint8_t *)ml_io_map(CMU_TOP_PA, CMU_TOP_SIZE);
++	hm_cmu_mfc = (volatile uint8_t *)ml_io_map(CMU_MFC_PA, CMU_MFC_SIZE);
++	hm_sysreg = (volatile uint8_t *)ml_io_map(SYSREG_MFC_PA, SYSREG_MFC_SIZE);
++	hm_mmu0 = (volatile uint8_t *)ml_io_map(SYSMMU0_PA, SYSMMU_SIZE);
++	hm_mmu1 = (volatile uint8_t *)ml_io_map(SYSMMU1_PA, SYSMMU_SIZE);
++	hm_regs = (volatile uint8_t *)ml_io_map(MFC_PA, MFC_SIZE);
++	if (!hm_pmu || !hm_cmu_top || !hm_cmu_mfc || !hm_sysreg || !hm_mmu0 || !hm_mmu1 || !hm_regs) {
++		printf("HEROLTE MFC: ml_io_map failed\n");
++		return;
++	}
++	int major = cdevsw_add(-1, &hm_cdevsw);
++	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-mfc") == NULL) {
++		printf("HEROLTE MFC: failed to register /dev/hakios-mfc\n");
++		return;
++	}
++	printf("HEROLTE MFC: /dev/hakios-mfc ready (on-demand pd-mfc, pool %#llx/%u MiB)\n",
++	    MFC_MEM_PA, MFC_MEM_SIZE >> 20);
++}
++
++#else
++bool herolte_mfc_is_active(void);
++bool herolte_mfc_is_active(void) { return false; }
++void herolte_mfc_init(void);
++void herolte_mfc_init(void) {}
++#endif /* ARM64_BOARD_CONFIG_HEROLTE */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 8692b66..1bd4bf5 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1080,6 +1080,7 @@ bsd_init(void)
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+ extern void herolte_drop_apply(void);
+ extern void herolte_wifi_early(void);
++extern void herolte_mfc_init(void);
+ #endif
+ 
+ void
+@@ -1113,6 +1114,8 @@ bsdinit_task(void)
+ 	herolte_drop_apply();
+ 	/* en0 for the Wi-Fi before wifid and configd look for it (bsd/dev/herolte_wifi.c) */
+ 	herolte_wifi_early();
++	/* Exynos 8890 MFC v10 hardware video decoder (/dev/hakios-mfc, on-demand pd-mfc). */
++	herolte_mfc_init();
+ #endif
+ 	load_init_program(p);
+ 	lock_trace = 1;
+diff --git a/bsd/sys/herolte_mfc.h b/bsd/sys/herolte_mfc.h
+new file mode 100644
+index 0000000..341001c
+--- /dev/null
++++ b/bsd/sys/herolte_mfc.h
+@@ -0,0 +1,63 @@
++/*
++ * /dev/hakios-mfc: Exynos 8890 MFC v10 (mfc0@152E0000) hardware video decoder
++ * interface for hero2lte (Galaxy S7 Edge SM-G935K, iOS 16.7.16).
++ *
++ * One client at a time: open() powers up pd-mfc, configures clocks/SysMMUs,
++ * loads mfc_fw.bin into contiguous DMA memory below 4 GiB, and boots the MFC
++ * RISC; close() tears down the instance and powers pd-mfc back down so
++ * 0390-0397 idle power is preserved.
++ */
++#ifndef _SYS_HEROLTE_MFC_H_
++#define _SYS_HEROLTE_MFC_H_
++
++#include <stdint.h>
++#include <sys/ioccom.h>
++
++#define HAKIOS_MFC_H264         0u
++#define HAKIOS_MFC_HEVC         1u
++
++struct hakios_mfc_open {
++	uint32_t codec;                 /* in: HAKIOS_MFC_H264 or HAKIOS_MFC_HEVC */
++	uint32_t header_bytes;          /* in: Annex B with SPS/PPS(/VPS) */
++	uint64_t header;                /* in: user pointer */
++	uint32_t width, height;         /* out: cropped display dimensions */
++	uint32_t flags;                 /* in/out: reserved (0 = copy out) */
++	uint32_t stride;                /* out: hardware DPB row stride */
++	uint32_t rows;                  /* out: hardware DPB luma rows */
++	uint32_t reserved;
++};
++
++struct hakios_mfc_decode {
++	uint64_t stream;                /* in: one access unit, Annex B */
++	uint32_t bytes;                 /* in: 0 = drain */
++	uint32_t tag;                   /* in: returned as shown_tag */
++	uint64_t y, uv;                 /* in: user NV12 output planes */
++	uint32_t y_stride, uv_stride;   /* in: output plane strides */
++	uint32_t shown;                 /* out: 1 if a frame was copied out */
++	uint32_t shown_tag;             /* out: tag of shown frame */
++	uint32_t width, height;         /* out: cropped display size */
++	uint32_t finished;              /* out: 1 when drain completed */
++	uint32_t room_width;            /* in: max width planes hold (0 = y_stride) */
++	uint32_t room_height;           /* in: max height planes hold (0 = height) */
++	uint32_t surface;               /* in: reserved */
++	int32_t slot;                   /* out: slot decoded into, -1 none */
++	int32_t shown_slot;             /* out: slot shown, -1 none */
++	uint32_t used;                  /* out: firmware-referenced slot mask */
++};
++
++struct hakios_mfc_info {
++	uint32_t fw_version;            /* out: F000 (kind<<24 | yy<<16 | mm<<8 | dd) */
++	uint32_t mfc_version;           /* out: F028 (0xA0 / 0xA01 on MFC v10) */
++	uint32_t pd_status;             /* out: PMU MFC_STATUS */
++	uint32_t pool_size;             /* out: DMA pool size in bytes */
++	uint64_t pool_pa;               /* out: DMA pool physical base */
++	uint64_t frames_decoded;        /* out: total frames decoded since boot */
++};
++
++#define HAKIOS_MFC_ZERO_COPY    1u
++
++#define HAKIOS_MFC_OPEN         _IOWR('M', 1, struct hakios_mfc_open)
++#define HAKIOS_MFC_DECODE       _IOWR('M', 2, struct hakios_mfc_decode)
++#define HAKIOS_MFC_INFO         _IOR('M', 3, struct hakios_mfc_info)
++
++#endif /* _SYS_HEROLTE_MFC_H_ */
