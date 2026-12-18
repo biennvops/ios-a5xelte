@@ -1,0 +1,728 @@
+diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
+index e11623a..ce70f04 100644
+--- a/bsd/dev/herolte_battery.c
++++ b/bsd/dev/herolte_battery.c
+@@ -22,6 +22,7 @@
+ #include <sys/conf.h>
+ #include <sys/uio.h>
+ #include <sys/errno.h>
++#include <sys/sysctl.h>
+ #include <miscfs/devfs/devfs.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+@@ -35,8 +36,10 @@ int herolte_fg_read(unsigned *percent, unsigned *mv, int *ma, unsigned *rem_mah,
+ #define FG_ADDR         0x36u
+ #define FG_REPCAP       0x05
+ #define FG_REPSOC       0x06
++#define FG_TEMP         0x08
+ #define FG_VCELL        0x09
+ #define FG_CURRENT      0x0a
++#define FG_AVGCURRENT   0x0b
+ #define FG_FULLCAP      0x10
+ /* DTB fuelgauge,capacity_max: Samsung shows 99.0 % of REPSOC as 100 %. */
+ #define FG_CAPACITY_MAX 990u
+@@ -211,34 +214,68 @@ fg_bus_setup(void)
+ }
+ 
+ /*
+- * Note FE 0406: the MAX77854's charger (Linux drivers/battery_v2/max77854_charger.c), registers 0xb0-0xc6 of its charger
+- * slave 0x69 (drivers/mfd/max77854.c I2C_ADDR_CHG 0xD2 >> 1; 0x66 is the top/PMIC slave, which reads 0xff there) on this same bus. Android's driver sets WDTEN (CHG_CNFG_00 bit 4) and clears the watchdog (CHG_CNFG_06
+- * WDTCLR, bit 0) at every health poll; TWRP showed CNFG_00 0x15 while charging. Nothing cleared it under iOS, so about
+- * 80 s after the hand-over the charger stopped ("not charging while iOS runs"). Read: DETAILS_00 0xb3 (CHGIN_DTLS
+- * bits 6:5, 3 = input valid), DETAILS_01 0xb4 (CHG_DTLS bits 3:0: 0-3 charging, 4 done; BAT_DTLS 6:4), CNFG_00 0xb7.
+- * Written: only WDTCLR, as Android does, while the hottest SoC sensor is under 60 C (0413; was 50) (the battery's thermistor is read
+- * by Android through an ADC we don't drive): above it, or if this kernel stops, the watchdog ends charging by itself.
+- * Boot-arg herochgwdt=0: read only.
++ * MAX77854 charger (0x69) and MUIC (0x25) on HSI2C_1 (shared with FG 0x36 and MFD/haptic 0x66 under fg_bus_mtx).
++ * Register map and recovery sequences verified against hero2lte boot-stock.img max77854_charger.c:
++ *   0xb2 CHG_INT_OK (bit 7 AICL_OK: 1=OK, 0=VBUS drooping), 0xb3 DETAILS_00 (6:5 CHGIN_DTLS 3=valid, 4:3 WCIN_DTLS),
++ *   0xb4 DETAILS_01 (6:4 BAT_DTLS, 3:0 CHG_DTLS: 0..3 charging, 4 done, 6 timer, 7 temp, 8 off, 0xa therm, 0xb WDT),
++ *   0xb5 DETAILS_02 (3:0 BYP_DTLS), 0xb7 CNFG_00 (bit 4 WDTEN 80 s, 3:0 MODE: 4=BUCK, 5=CHG|BUCK),
++ *   0xb8 CNFG_01 (0x38: FCHGTIME=0), 0xb9 CNFG_02 (7:6 OTG_ILIM, 5:0 CHG_CC 50 mA/step),
++ *   0xba CNFG_03 (0x38: TO_TIME 70m, TO_ITH 150mA), 0xbb CNFG_04 (5:0 CHG_CV_PRM: 0x18=4.350 V),
++ *   0xbd CNFG_06 (3:2 CHGPROT: 0x0c=unlocked, bit 0 WDTCLR), 0xc0 CNFG_09 (6:0 CHGIN_ILIM 33.33 mA/step),
++ *   0xc3 CNFG_12 (bit 6 WCINSEL, bit 5 CHGINSEL, 4:1 VCHGIN_REG/B2SOVRC, bit 0 CHG_EN mirror).
++ * Boot-args: herochgwdt=0 leaves the charger read-only; herochgma=<mA> sets wired input limit (default 1500, max 2000).
+  */
+-#define CHG_ADDR        0x69u
+-#define CHG_DETAILS_00  0xb3
+-#define CHG_DETAILS_01  0xb4
+-#define CHG_DETAILS_02  0xb5
+-#define CHG_CNFG_00     0xb7
+-#define CHG_CNFG_02     0xb9
+-#define CHG_CNFG_06     0xbd
+-#define CHG_CNFG_09     0xc0
+-#define CHG_WDTEN       0x10u
+-#define CHG_WDTCLR      0x01u
+-#define CHG_KICK_MAX_C  60      /* 0413: 50 cut the watchdog under load (SoC sensors, not the battery) */
++#define CHG_ADDR            0x69u
++#define CHG_INT_OK          0xb2
++#define CHG_DETAILS_00      0xb3
++#define CHG_DETAILS_01      0xb4
++#define CHG_DETAILS_02      0xb5
++#define CHG_CNFG_00         0xb7
++#define CHG_CNFG_01         0xb8
++#define CHG_CNFG_02         0xb9
++#define CHG_CNFG_03         0xba
++#define CHG_CNFG_04         0xbb
++#define CHG_CNFG_06         0xbd
++#define CHG_CNFG_09         0xc0
++#define CHG_CNFG_12         0xc3
++#define CHG_INT_OK_AICL     0x80u
++#define CHG_MODE_MASK       0x0fu
++#define CHG_MODE_BUCK       0x04u
++#define CHG_MODE_CHG        0x05u
++#define CHG_WDTEN           0x10u
++#define CHG_PROT_UNLOCK     0x0cu
++#define CHG_WDTCLR          0x01u
++#define CHG_CNFG12_CHGINSEL 0x20u
++#define CHG_CNFG12_CHGEN    0x01u
++#define CHG_CV_4350MV       0x18u
++#define CHG_CC_MIN_REG      0x1eu   /* 1500 mA */
++#define CHG_CC_2100MA       0x2au   /* 2100 mA (stock sec_battery charging_current) */
++#define CHG_ILIM_MIN_REG    0x0fu   /* 500 mA AICL backoff floor */
++#define CHG_BAT_HOT_DC      450     /* 45.0 C pause (Samsung HT=50 C, HR=45 C) */
++#define CHG_BAT_COOL_DC     420     /* 42.0 C resume */
++#define CHG_BAT_COLD_DC     0       /* 0.0 C pause */
++#define CHG_BAT_WARM_DC     50      /* 5.0 C resume */
++#define CHG_SOC_HOT_C       85      /* 85 C SoC emergency pause */
++#define CHG_SOC_COOL_C      78      /* 78 C SoC resume */
++#define CHG_RECHG_MV        4250u   /* restart charging if DONE and VCELL < 4.25 V */
++
++#define MUIC_ADDR           0x25u
++#define MUIC_STATUS2        0x05    /* bit 6 VBVOLT, bit 3 CHGDETRUN, 2:0 CHGTYP */
++#define MUIC_CONTROL1       0x0c    /* 0x49 = USB_AP */
++
++static unsigned fg_last_pct, fg_last_mv;
++static int fg_last_ma, fg_last_avg_ma;
++static bool chg_inited, chg_therm_pause, chg_was_wired, chg_muic_recheck;
++static uint8_t chg_cur_ilim;
++static unsigned chg_aicl_hits, chg_poll_cnt, chg_kick_cnt, chg_recov_cnt, chg_aicl_drops;
+ 
+ static bool
+-chg_byte(uint8_t reg, uint8_t *value)
++i2c1_read_reg(uint8_t addr, uint8_t reg, uint8_t *value)
+ {
+ 	bool ok = false;
+ 	for (unsigned attempt = 0; attempt < 3 && !ok; attempt++) {
+ 		lck_mtx_lock(&fg_bus_mtx);
+-		fg_addr = CHG_ADDR;
++		fg_addr = addr;
+ 		ok = fg_message(false, &reg, 1, false) && fg_message(true, value, 1, true);
+ 		fg_addr = FG_ADDR;
+ 		lck_mtx_unlock(&fg_bus_mtx);
+@@ -250,27 +287,232 @@ chg_byte(uint8_t reg, uint8_t *value)
+ }
+ 
+ static bool
+-chg_write(uint8_t reg, uint8_t value)
++i2c1_write_reg(uint8_t addr, uint8_t reg, uint8_t value)
+ {
+ 	uint8_t b[2] = { reg, value };
+-	lck_mtx_lock(&fg_bus_mtx);
+-	fg_addr = CHG_ADDR;
+-	bool ok = fg_message(false, b, 2, true);
+-	fg_addr = FG_ADDR;
+-	lck_mtx_unlock(&fg_bus_mtx);
++	bool ok = false;
++	for (unsigned attempt = 0; attempt < 3 && !ok; attempt++) {
++		lck_mtx_lock(&fg_bus_mtx);
++		fg_addr = addr;
++		ok = fg_message(false, b, 2, true);
++		fg_addr = FG_ADDR;
++		lck_mtx_unlock(&fg_bus_mtx);
++		if (!ok) {
++			delay(500);
++		}
++	}
+ 	return ok;
+ }
+ 
+-int herolte_chg_poll(bool *external, bool *charging, bool *full);
+-int
+-herolte_chg_poll(bool *external, bool *charging, bool *full)
++static bool
++chg_byte(uint8_t reg, uint8_t *value)
++{
++	return i2c1_read_reg(CHG_ADDR, reg, value);
++}
++
++static bool
++chg_write(uint8_t reg, uint8_t value)
++{
++	return i2c1_write_reg(CHG_ADDR, reg, value);
++}
++
++static bool
++chg_update(uint8_t reg, uint8_t val, uint8_t mask)
++{
++	uint8_t old = 0;
++	if (!chg_byte(reg, &old)) {
++		return false;
++	}
++	uint8_t nv = (uint8_t)((old & ~mask) | (val & mask));
++	if (nv == old) {
++		return true;
++	}
++	return chg_write(reg, nv);
++}
++
++/* Matches stock max77854_set_input_current(): 33.33 mA/step (500 mA=0x0f, 1500 mA=0x2d, 2000 mA=0x3c). */
++static uint8_t
++chg_ilim_reg(unsigned ma)
++{
++	if (ma > 2000u) {
++		ma = 2000u;
++	}
++	unsigned q = ma / 100u, r = ma % 100u;
++	return (uint8_t)(q * 3u + (r > 66u ? 2u : r > 32u ? 1u : 0u));
++}
++
++/* Unlock CHGPROT (CNFG_06 bits 3:2 = 0x0c) and kick WDTCLR (bit 0). */
++static bool
++chg_unlock(uint8_t *c6_out)
++{
++	uint8_t c6 = 0;
++	for (unsigned attempt = 0; attempt < 5; attempt++) {
++		if (!chg_byte(CHG_CNFG_06, &c6)) {
++			return false;
++		}
++		if ((c6 & CHG_PROT_UNLOCK) == CHG_PROT_UNLOCK) {
++			if (c6_out) {
++				*c6_out = c6;
++			}
++			return true;
++		}
++		(void)chg_write(CHG_CNFG_06, (uint8_t)(c6 | CHG_PROT_UNLOCK | CHG_WDTCLR));
++		delay(5000);
++	}
++	if (c6_out) {
++		*c6_out = c6;
++	}
++	return (c6 & CHG_PROT_UNLOCK) == CHG_PROT_UNLOCK;
++}
++
++/* Ensure safe Samsung baseline registers (matches stock max77854_charger_initialize). */
++static bool
++chg_ensure_config(bool wired, bool pause_chg, uint8_t ilim_reg)
++{
++	uint8_t c6 = 0;
++	if (!chg_unlock(&c6)) {
++		return false;
++	}
++	/* Disable fixed fast-charge safety timer (0x38); keep top-off 70 min / 150 mA (0x38). */
++	(void)chg_update(CHG_CNFG_01, 0x38u, 0xffu);
++	(void)chg_update(CHG_CNFG_03, 0x38u, 0xffu);
++	/* Fast-charge current: keep OTG_ILIM (default 0x40=900 mA), clamp CHG_CC to [1500, 2100] mA. */
++	uint8_t c2 = 0;
++	if (chg_byte(CHG_CNFG_02, &c2)) {
++		uint8_t otg = (c2 & 0xc0u) ? (c2 & 0xc0u) : 0x40u;
++		uint8_t cc = c2 & 0x3fu;
++		if (cc < CHG_CC_MIN_REG || cc > CHG_CC_2100MA) {
++			cc = CHG_CC_2100MA;
++		}
++		if ((uint8_t)(otg | cc) != c2) {
++			(void)chg_write(CHG_CNFG_02, (uint8_t)(otg | cc));
++		}
++	}
++	/* Float voltage 4.350 V (0x18), never higher. */
++	(void)chg_update(CHG_CNFG_04, CHG_CV_4350MV, 0x3fu);
++	/* Wired path + VCHGIN_REG 4.5 V (bits 4:1 = 0) + CHG_EN mirror (bit 0). */
++	uint8_t c12_mask = 0x1eu | CHG_CNFG12_CHGEN | (wired ? CHG_CNFG12_CHGINSEL : 0u);
++	uint8_t c12_val = (pause_chg ? 0u : CHG_CNFG12_CHGEN) | (wired ? CHG_CNFG12_CHGINSEL : 0u);
++	(void)chg_update(CHG_CNFG_12, c12_val, c12_mask);
++	if (wired && ilim_reg > 0) {
++		(void)chg_update(CHG_CNFG_09, ilim_reg, 0x7fu);
++	}
++	/* WDTEN (bit 4) + BUCK|CHG_EN (0x05) or BUCK-only (0x04) when thermally paused. */
++	uint8_t want_c0 = (uint8_t)(CHG_WDTEN | (pause_chg ? CHG_MODE_BUCK : CHG_MODE_CHG));
++	(void)chg_update(CHG_CNFG_00, want_c0, CHG_WDTEN | CHG_MODE_MASK);
++	(void)chg_write(CHG_CNFG_06, (uint8_t)(c6 | CHG_PROT_UNLOCK | CHG_WDTCLR));
++	return true;
++}
++
++/* Samsung max77854_get_charging_health() fault/recharge recovery: toggle CHG_EN 0 -> CV -> 1. */
++static void
++chg_restart(bool wired, uint8_t ilim_reg)
++{
++	uint8_t c6 = 0;
++	if (!chg_unlock(&c6)) {
++		return;
++	}
++	(void)chg_update(CHG_CNFG_00, 0u, 0x01u);
++	(void)chg_update(CHG_CNFG_12, 0u, CHG_CNFG12_CHGEN);
++	delay(5000);
++	(void)chg_ensure_config(wired, false, ilim_reg);
++	chg_recov_cnt++;
++}
++
++/* After a physical cable replug, MAX77854 MUIC resets CONTROL1 to open (0x00); restore USB_AP (0x49). */
++static void
++chg_muic_restore_usb_ap(void)
++{
++	uint8_t st2 = 0, ctrl1 = 0;
++	if (!i2c1_read_reg(MUIC_ADDR, MUIC_STATUS2, &st2) ||
++	    !i2c1_read_reg(MUIC_ADDR, MUIC_CONTROL1, &ctrl1)) {
++		return;
++	}
++	if (!(st2 & 0x40u)) {           /* VBVOLT low */
++		chg_muic_recheck = false;
++		return;
++	}
++	if (st2 & 0x08u) {              /* CHGDETRUN still in progress: retry next poll */
++		chg_muic_recheck = true;
++		return;
++	}
++	chg_muic_recheck = false;
++	if ((ctrl1 & 0x3fu) != 0x09u) {
++		if (i2c1_write_reg(MUIC_ADDR, MUIC_CONTROL1, 0x49u)) {
++			printf("HEROLTE CHG: MUIC replug USB_AP (ctrl1 %#x -> 0x49, st2=%#x)\n", ctrl1, st2);
++		}
++	}
++}
++
++static int
++chg_get_kick_arg(void)
+ {
+ 	static int kick = -1;
+ 	if (kick < 0) {
+ 		kick = 1;
+ 		PE_parse_boot_argn("herochgwdt", &kick, sizeof(kick));
+ 	}
+-	uint8_t d0, d1, d2, c0, c2, c6, c9;
++	return kick;
++}
++
++static int
++chg_get_ilim_arg(void)
++{
++	static int ilim_ma = -1;
++	if (ilim_ma < 0) {
++		ilim_ma = 1500;
++		PE_parse_boot_argn("herochgma", &ilim_ma, sizeof(ilim_ma));
++		if (ilim_ma < 0) {
++			ilim_ma = 0;
++		} else if (ilim_ma > 2000) {
++			ilim_ma = 2000;
++		}
++	}
++	return ilim_ma;
++}
++
++static void
++herolte_chg_init(void)
++{
++	if (chg_inited || !fg_i2c) {
++		return;
++	}
++	uint8_t d0 = 0, d1 = 0, c0 = 0, c6 = 0;
++	if (!chg_byte(CHG_DETAILS_00, &d0) || !chg_byte(CHG_DETAILS_01, &d1) ||
++	    !chg_byte(CHG_CNFG_00, &c0) || !chg_byte(CHG_CNFG_06, &c6)) {
++		return;
++	}
++	if (d0 == 0xff && d1 == 0xff && c0 == 0xff && c6 == 0xff) {
++		return;
++	}
++	chg_inited = true;
++	int kick = chg_get_kick_arg();
++	int ilim_ma = chg_get_ilim_arg();
++	bool wired = ((d0 >> 5) & 3u) == 3u;
++	chg_cur_ilim = ilim_ma > 0 ? chg_ilim_reg((unsigned)ilim_ma) : 0u;
++	chg_was_wired = wired;
++	if (kick) {
++		if (chg_ensure_config(wired, false, chg_cur_ilim)) {
++			chg_kick_cnt++;
++		}
++	}
++	uint8_t c9 = 0, c12 = 0, ok = 0;
++	(void)chg_byte(CHG_CNFG_00, &c0);
++	(void)chg_byte(CHG_CNFG_06, &c6);
++	(void)chg_byte(CHG_CNFG_09, &c9);
++	(void)chg_byte(CHG_CNFG_12, &c12);
++	(void)chg_byte(CHG_INT_OK, &ok);
++	printf("HEROLTE CHG: init ok=%#x d0=%#x d1=%#x c0=%#x c6=%#x c9=%#x c12=%#x (ilim=%dmA kick=%d)\n",
++	    ok, d0, d1, c0, c6, c9, c12, ilim_ma, kick);
++}
++
++int herolte_chg_poll(bool *external, bool *charging, bool *full);
++int
++herolte_chg_poll(bool *external, bool *charging, bool *full)
++{
++	int kick = chg_get_kick_arg();
++	int ilim_ma = chg_get_ilim_arg();
++	uint8_t int_ok = 0xff, d0, d1, d2, c0, c2, c4 = 0, c6, c9, c12 = 0;
+ 	if (!fg_i2c || !chg_byte(CHG_DETAILS_00, &d0) || !chg_byte(CHG_DETAILS_01, &d1) ||
+ 	    !chg_byte(CHG_DETAILS_02, &d2) || !chg_byte(CHG_CNFG_00, &c0) || !chg_byte(CHG_CNFG_02, &c2) ||
+ 	    !chg_byte(CHG_CNFG_06, &c6) || !chg_byte(CHG_CNFG_09, &c9)) {
+@@ -283,47 +525,139 @@ herolte_chg_poll(bool *external, bool *charging, bool *full)
+ 		}
+ 		return -1;              /* the caller falls back to the gauge's current */
+ 	}
+-	extern volatile int herolte_soc_top_c;          /* herolte_gpu.c (0406) */
++	(void)chg_byte(CHG_INT_OK, &int_ok);
++	(void)chg_byte(CHG_CNFG_04, &c4);
++	(void)chg_byte(CHG_CNFG_12, &c12);
++
++	chg_poll_cnt++;
++	bool wired = ((d0 >> 5) & 3u) == 3u;
++	bool wireless = ((d0 >> 3) & 3u) == 3u;
++	bool ext = wired || wireless;
++	uint8_t want9 = ilim_ma > 0 ? chg_ilim_reg((unsigned)ilim_ma) : 0u;
++
++	extern volatile int herolte_soc_top_c;          /* herolte_gpu.c */
++	extern volatile int herolte_fg_temp_dc;         /* herolte_gpu.c, tenths of C */
+ 	int soc = herolte_soc_top_c;
+-	bool kicked = false;
+-	static unsigned polls;
+-	/* The TMUs are first read about a minute in: until then (the first five polls, 2.5 min) clear it anyway. */
+-	bool cool = soc > -1000 ? soc < CHG_KICK_MAX_C : polls++ < 5;
+-	if (kick && (c0 & CHG_WDTEN) && cool) {
+-		kicked = chg_write(CHG_CNFG_06, (uint8_t)(c6 | CHG_WDTCLR));
++	int bat_dc = herolte_fg_temp_dc;
++	bool bat_valid = bat_dc > -500 && bat_dc < 1000;
++	bool prev_pause = chg_therm_pause;
++	if (!chg_therm_pause) {
++		if ((bat_valid && (bat_dc >= CHG_BAT_HOT_DC || bat_dc <= CHG_BAT_COLD_DC)) ||
++		    (soc > -1000 && soc >= CHG_SOC_HOT_C)) {
++			chg_therm_pause = true;
++		}
++	} else {
++		if ((!bat_valid || (bat_dc <= CHG_BAT_COOL_DC && bat_dc >= CHG_BAT_WARM_DC)) &&
++		    (soc <= -1000 || soc <= CHG_SOC_COOL_C)) {
++			chg_therm_pause = false;
++		}
+ 	}
+-	/*
+-	 * Note FE 0411: S-Boot leaves the input current limit at 500 mA (CNFG_09 0x0f, 33.3 mA steps), less than the phone
+-	 * uses with the screen on: "charging" while the gauge reads -55 mA (boot 6). Android's driver set 0x2d (1500 mA) on
+-	 * the same cable and port in TWRP. With a valid input and the SoC cool, the limit goes to herochgma (default 1500,
+-	 * at most 2000; 0 leaves S-Boot's).
+-	 */
+-	static int ilim_ma = -1;
+-	if (ilim_ma < 0) {
+-		ilim_ma = 1500;
+-		PE_parse_boot_argn("herochgma", &ilim_ma, sizeof(ilim_ma));
+-		ilim_ma = ilim_ma > 2000 ? 2000 : ilim_ma;
++	if (chg_therm_pause != prev_pause) {
++		printf("HEROLTE CHG: thermal %s (bat=%d.%d C, SoC=%d C)\n",
++		    chg_therm_pause ? "PAUSE" : "RESUME", bat_dc / 10, (bat_dc < 0 ? -bat_dc : bat_dc) % 10, soc);
+ 	}
+-	uint8_t want9 = (uint8_t)(ilim_ma / 33);
+-	if (ilim_ma > 0 && ((d0 >> 5) & 3u) == 3u && cool && (c9 & 0x7fu) < want9 && (c6 & 0x0cu) == 0x0cu) {
+-		uint8_t n9 = (uint8_t)((c9 & 0x80u) | want9);
+-		if (chg_write(CHG_CNFG_09, n9) && chg_byte(CHG_CNFG_09, &c9)) {
+-			printf("NOTEFE CHG: input limit %u mA -> %#x (read back %#x)\n", (unsigned)ilim_ma, n9, c9);
++
++	bool kicked = false;
++	if (kick) {
++		bool replugged = wired && !chg_was_wired;
++		bool unlocked_needed = !chg_inited || (c6 & CHG_PROT_UNLOCK) != CHG_PROT_UNLOCK;
++		if (!wired) {
++			chg_aicl_hits = 0;
++			chg_cur_ilim = want9;
++			chg_muic_recheck = false;
++		} else if (replugged || chg_cur_ilim == 0) {
++			chg_aicl_hits = 0;
++			chg_cur_ilim = want9;
++		}
++
++		/* Ensure registers & WDTEN=1 on init, relock, replug, or mode mismatch. */
++		uint8_t want_c0 = (uint8_t)(CHG_WDTEN | (chg_therm_pause ? CHG_MODE_BUCK : CHG_MODE_CHG));
++		bool mode_wrong = (c0 & (CHG_WDTEN | CHG_MODE_MASK)) != want_c0;
++		bool path_wrong = wired && (((c12 & CHG_CNFG12_CHGINSEL) == 0) ||
++		    ((c12 & CHG_CNFG12_CHGEN) != (chg_therm_pause ? 0u : CHG_CNFG12_CHGEN)));
++		if (unlocked_needed || replugged || mode_wrong || path_wrong) {
++			chg_inited = true;
++			kicked = chg_ensure_config(wired, chg_therm_pause, chg_cur_ilim);
++			if (kicked) {
++				chg_kick_cnt++;
++			}
++			(void)chg_byte(CHG_CNFG_00, &c0);
++			(void)chg_byte(CHG_CNFG_06, &c6);
++			(void)chg_byte(CHG_CNFG_09, &c9);
++			(void)chg_byte(CHG_CNFG_12, &c12);
++			(void)chg_byte(CHG_DETAILS_01, &d1);
++		} else {
++			/* Always kick 80 s hardware watchdog while kernel is alive. */
++			kicked = chg_write(CHG_CNFG_06, (uint8_t)(c6 | CHG_PROT_UNLOCK | CHG_WDTCLR));
++			if (kicked) {
++				chg_kick_cnt++;
++			}
++		}
++
++		/* Replug MUIC AP-USB check (only touches CONTROL1 if switches left open). */
++		if (replugged || (wired && chg_muic_recheck)) {
++			chg_muic_restore_usb_ap();
++		}
++
++		/* Wired input current limit & AICL droop backoff. */
++		if (wired && want9 > 0 && !chg_therm_pause) {
++			if (!(int_ok & CHG_INT_OK_AICL)) {
++				if (++chg_aicl_hits >= 2u && (c9 & 0x7fu) > CHG_ILIM_MIN_REG) {
++					uint8_t cur = c9 & 0x7fu;
++					uint8_t next = (cur > CHG_ILIM_MIN_REG + 3u) ? (uint8_t)(cur - 3u) : CHG_ILIM_MIN_REG;
++					chg_cur_ilim = next;
++					chg_aicl_hits = 0;
++					if (chg_update(CHG_CNFG_09, next, 0x7fu) && chg_byte(CHG_CNFG_09, &c9)) {
++						chg_aicl_drops++;
++						printf("HEROLTE CHG: AICL active (ok=%#x), input limit %#x -> %#x\n", int_ok, cur, c9);
++					}
++				}
++			} else {
++				chg_aicl_hits = 0;
++				if ((c9 & 0x7fu) < chg_cur_ilim) {
++					uint8_t n9 = (uint8_t)((c9 & 0x80u) | chg_cur_ilim);
++					if (chg_write(CHG_CNFG_09, n9) && chg_byte(CHG_CNFG_09, &c9)) {
++						printf("HEROLTE CHG: input limit restored -> %#x (read back %#x)\n", n9, c9);
++					}
++				}
++			}
++		}
++
++		/* Fault / WDT / recharge recovery when external power valid and battery present/OK. */
++		unsigned dtls_now = d1 & 0x0fu;
++		unsigned bat_now = (d1 >> 4) & 7u;
++		bool bat_ok = (bat_now == 1u || bat_now == 3u || bat_now == 4u);
++		bool fault_dtls = (dtls_now == 0x06u || dtls_now == 0x07u || dtls_now == 0x08u || dtls_now == 0x0bu);
++		bool need_rechg = (dtls_now == 0x04u && fg_last_mv >= 2800u && fg_last_mv < CHG_RECHG_MV);
++		if (ext && !chg_therm_pause && bat_ok && (fault_dtls || need_rechg)) {
++			uint8_t old_d1 = d1;
++			chg_restart(wired, chg_cur_ilim);
++			(void)chg_byte(CHG_DETAILS_01, &d1);
++			(void)chg_byte(CHG_CNFG_00, &c0);
++			(void)chg_byte(CHG_CNFG_06, &c6);
++			(void)chg_byte(CHG_CNFG_09, &c9);
++			(void)chg_byte(CHG_CNFG_12, &c12);
++			printf("HEROLTE CHG: %s recovery d1 %#x -> %#x (c0=%#x c12=%#x v=%umV)\n",
++			    need_rechg ? "recharge" : "fault", old_d1, d1, c0, c12, fg_last_mv);
+ 		}
+ 	}
++	chg_was_wired = wired;
++
+ 	unsigned dtls = d1 & 0x0fu;
+-	*external = ((d0 >> 5) & 3u) == 3u;
++	*external = ext;
+ 	extern volatile uint32_t herolte_usb_cable;
+-	__atomic_store_n(&herolte_usb_cable, *external ? 1u : 0u, __ATOMIC_RELEASE);
+-	*charging = *external && dtls <= 3u;
+-	*full = *external && dtls == 4u;
++	__atomic_store_n(&herolte_usb_cable, wired ? 1u : 0u, __ATOMIC_RELEASE);
++	*charging = ext && dtls <= 3u;
++	*full = ext && dtls == 4u;
+ 	static unsigned logged;
+ 	static uint8_t last_d1 = 0xff, last_c0 = 0xff, last_d0 = 0xff;
+ 	if (logged++ % 10 == 0 || d1 != last_d1 || c0 != last_c0 || d0 != last_d0) {
+-		printf("NOTEFE CHG: in=%u dtls=%#x bat=%u byp=%#x cnfg00=%#x cnfg02=%#x cnfg06=%#x cnfg09=%#x | %s%s (SoC %d C)\n",
+-		    (d0 >> 5) & 3u, dtls, (d1 >> 4) & 7u, d2 & 0x0fu, c0, c2, c6, c9,
+-		    !(c0 & CHG_WDTEN) ? "watchdog off" : kicked ? "watchdog cleared" : kick ? "watchdog NOT cleared" : "read only",
+-		    *charging ? ", charging" : *full ? ", full" : *external ? ", cable, not charging" : ", no cable", soc);
++		printf("NOTEFE CHG: in=%u/%u ok=%#x dtls=%#x bat=%u byp=%#x c0=%#x c2=%#x c4=%#x c6=%#x c9=%#x c12=%#x | %s%s (bat=%d.%dC SoC=%dC kicks=%u rec=%u)\n",
++		    (d0 >> 5) & 3u, (d0 >> 3) & 3u, int_ok, dtls, (d1 >> 4) & 7u, d2 & 0x0fu,
++		    c0, c2, c4, c6, c9, c12,
++		    !(c0 & CHG_WDTEN) ? "wdt off" : kicked ? "wdt ok" : kick ? "wdt err" : "ro",
++		    chg_therm_pause ? ", therm-pause" : *charging ? ", charging" : *full ? ", full" : ext ? ", cable" : ", unplugged",
++		    bat_dc / 10, (bat_dc < 0 ? -bat_dc : bat_dc) % 10, soc, chg_kick_cnt, chg_recov_cnt);
+ 	}
+ 	last_d1 = d1;
+ 	last_c0 = c0;
+@@ -331,6 +665,68 @@ herolte_chg_poll(bool *external, bool *charging, bool *full)
+ 	return 0;
+ }
+ 
++static int
++sysctl_herolte_chg_status SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	char buf[256];
++	uint8_t ok = 0, d0 = 0, d1 = 0, d2 = 0, c0 = 0, c1 = 0, c2 = 0, c4 = 0, c6 = 0, c9 = 0, c12 = 0;
++	uint8_t mst2 = 0, mctrl1 = 0;
++	uint16_t soc_r = 0, vc_r = 0, cur_r = 0, avg_r = 0, tmp_r = 0;
++	unsigned pct = fg_last_pct, mv = fg_last_mv;
++	int ma = fg_last_ma, avg_ma = fg_last_avg_ma, bat_dc = -10000;
++	if (fg_i2c) {
++		if (fg_word(FG_REPSOC, &soc_r)) {
++			unsigned pm = ((unsigned)soc_r * 10u) >> 8;
++			unsigned p = (pm * 1000u / FG_CAPACITY_MAX + 5u) / 10u;
++			pct = p > 100u ? 100u : p;
++		}
++		if (fg_word(FG_VCELL, &vc_r)) {
++			mv = (unsigned)(((uint64_t)vc_r * 78125u) / 1000000u);
++		}
++		if (fg_word(FG_CURRENT, &cur_r)) {
++			ma = (int)(((int64_t)(int16_t)cur_r * 15625) / 100000);
++		}
++		if (fg_word(FG_AVGCURRENT, &avg_r)) {
++			avg_ma = (int)(((int64_t)(int16_t)avg_r * 15625) / 100000);
++		}
++		if (fg_word(FG_TEMP, &tmp_r)) {
++			bat_dc = (int)(int16_t)tmp_r * 10 / 256;
++		}
++		(void)chg_byte(CHG_INT_OK, &ok);
++		(void)chg_byte(CHG_DETAILS_00, &d0);
++		(void)chg_byte(CHG_DETAILS_01, &d1);
++		(void)chg_byte(CHG_DETAILS_02, &d2);
++		(void)chg_byte(CHG_CNFG_00, &c0);
++		(void)chg_byte(CHG_CNFG_01, &c1);
++		(void)chg_byte(CHG_CNFG_02, &c2);
++		(void)chg_byte(CHG_CNFG_04, &c4);
++		(void)chg_byte(CHG_CNFG_06, &c6);
++		(void)chg_byte(CHG_CNFG_09, &c9);
++		(void)chg_byte(CHG_CNFG_12, &c12);
++		(void)i2c1_read_reg(MUIC_ADDR, MUIC_STATUS2, &mst2);
++		(void)i2c1_read_reg(MUIC_ADDR, MUIC_CONTROL1, &mctrl1);
++	}
++	int bat_abs = bat_dc < 0 ? -bat_dc : bat_dc;
++	int n = snprintf(buf, sizeof(buf),
++	    "soc=%u%% mv=%u ma=%d avg=%d bat=%s%d.%dC | ok=%#x d0=%#x d1=%#x d2=%#x "
++	    "c0=%#x c1=%#x c2=%#x c4=%#x c6=%#x c9=%#x c12=%#x | muic=%#x/%#x | "
++	    "polls=%u kicks=%u rec=%u aicl=%u pause=%d",
++	    pct, mv, ma, avg_ma, bat_dc < 0 ? "-" : "", bat_abs / 10, bat_abs % 10,
++	    ok, d0, d1, d2, c0, c1, c2, c4, c6, c9, c12, mst2, mctrl1,
++	    chg_poll_cnt, chg_kick_cnt, chg_recov_cnt, chg_aicl_drops, chg_therm_pause ? 1 : 0);
++	if (n < 0) {
++		return EINVAL;
++	}
++	size_t len = (size_t)n < sizeof(buf) ? (size_t)n + 1 : sizeof(buf);
++	return SYSCTL_OUT(req, buf, len);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, herolte_chg_status,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_herolte_chg_status, "A",
++    "MAX77854 charger, fuel gauge, and MUIC live status");
++
+ int
+ herolte_fg_init(void)
+ {
+@@ -348,13 +744,14 @@ herolte_fg_init(void)
+ 		return -1;
+ 	}
+ 	printf("HEROLTE FG: MAX77854 answers, REPSOC=%#x\n", soc);
++	herolte_chg_init();
+ 	return 0;
+ }
+ 
+ int
+ herolte_fg_read(unsigned *percent, unsigned *mv, int *ma, unsigned *rem_mah, unsigned *full_mah)
+ {
+-	uint16_t soc, vcell, current, rem, full;
++	uint16_t soc, vcell, current, avg_cur, rem, full;
+ 	if (!fg_i2c || !fg_word(FG_REPSOC, &soc) || !fg_word(FG_VCELL, &vcell) ||
+ 	    !fg_word(FG_CURRENT, &current) || !fg_word(FG_REPCAP, &rem) ||
+ 	    !fg_word(FG_FULLCAP, &full)) {
+@@ -363,9 +760,12 @@ herolte_fg_read(unsigned *percent, unsigned *mv, int *ma, unsigned *rem_mah, uns
+ 	/* (0330) TEMP 0x08: signed, 1/256 degree (the MAX17047 family's; Linux in TWRP read 30.6 C from it) */
+ 	extern volatile int herolte_fg_temp_dc;         /* bsd/dev/herolte_gpu.c, for the heat limit */
+ 	uint16_t temp;
+-	if (fg_word(0x08, &temp)) {
++	if (fg_word(FG_TEMP, &temp)) {
+ 		herolte_fg_temp_dc = (int)(int16_t)temp * 10 / 256;
+ 	}
++	if (fg_word(FG_AVGCURRENT, &avg_cur)) {
++		fg_last_avg_ma = (int)(((int64_t)(int16_t)avg_cur * 15625) / 100000);
++	}
+ 	unsigned permille = ((unsigned)soc * 10u) >> 8;
+ 	unsigned p = (permille * 1000u / FG_CAPACITY_MAX + 5u) / 10u;
+ 	*percent = p > 100 ? 100 : p;
+@@ -373,6 +773,9 @@ herolte_fg_read(unsigned *percent, unsigned *mv, int *ma, unsigned *rem_mah, uns
+ 	*ma = (int)(((int64_t)(int16_t)current * 15625) / 100000);
+ 	*rem_mah = rem / 2u;
+ 	*full_mah = full / 2u;
++	fg_last_pct = *percent;
++	fg_last_mv = *mv;
++	fg_last_ma = *ma;
+ 	return 0;
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 7109ec0..878cea4 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -13,11 +13,12 @@
+ #include <libkern/c++/OSCollectionIterator.h>
+ #include <pexpert/pexpert.h>
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+-/* bsd/dev/herolte_battery.c: MAX77854 fuel gauge, read-only. */
++/* bsd/dev/herolte_battery.c: MAX77854 fuel gauge & charger. */
+ extern "C" int herolte_fg_init(void);
+ extern "C" int herolte_chg_poll(bool *external, bool *charging, bool *full);       /* Note FE 0406 */
+ extern "C" int herolte_fg_read(unsigned *percent, unsigned *mv, int *ma,
+     unsigned *rem_mah, unsigned *full_mah);
++extern "C" volatile int herolte_fg_temp_dc;     /* bsd/dev/herolte_gpu.c, tenths of C */
+ #define BATTERY_DESIGN_MAH 3000u        /* SM-G930F EB-BG930ABE */
+ #else
+ /* bsd/dev/sweet_spmi.c */
+@@ -36,7 +37,7 @@ public:
+ private:
+ 	IOWorkLoop *fLoop;
+ 	IOTimerEventSource *fTimer;
+-	bool fTimerAdded, fRunning, fReal;
++	bool fTimerAdded, fRunning, fReal, fExternal;
+ 	int fLastMode;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+@@ -61,7 +62,7 @@ SweetBattery::init(OSDictionary *dictionary)
+ 	}
+ 	fLoop = NULL;
+ 	fTimer = NULL;
+-	fTimerAdded = fRunning = fReal = false;
++	fTimerAdded = fRunning = fReal = fExternal = false;
+ 	if (dictionary) {
+ 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
+ 		if (!it) {
+@@ -132,12 +133,22 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	putNumber("AppleRawMaxCapacity", BATTERY_DESIGN_MAH);
+ 	putNumber("DesignCapacity", BATTERY_DESIGN_MAH);
+ 	putNumber("InstantAmperage", (UInt32)ma);
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	int tempDc = herolte_fg_temp_dc;
++	bool tempMeasured = measured && tempDc > -500 && tempDc < 1000;
++	putNumber("Temperature", tempMeasured ? (UInt32)(tempDc * 10) : 2500);
++	putBool("SweetBatteryHardwareSampleValid", measured);
++	putBool("SweetBatteryCurrentValid", currentValid);
++	putBool("SweetBatterySOCEstimated", measured);
++	putBool("SweetBatteryTemperatureEstimated", !tempMeasured);
++#else
+ 	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
+ 	putNumber("Temperature", 2500);
+ 	putBool("SweetBatteryHardwareSampleValid", measured);
+ 	putBool("SweetBatteryCurrentValid", currentValid);
+ 	putBool("SweetBatterySOCEstimated", measured);
+ 	putBool("SweetBatteryTemperatureEstimated", true);
++#endif
+ 	putBool("SweetBatteryFallback", !measured);
+ 	putNumber("SweetBatteryPercent", percent);
+ 
+@@ -237,6 +248,7 @@ SweetBattery::poll(void)
+ 	if (!chgok) {
+ 		external = charging = ma > 20;
+ 	}
++	fExternal = external;
+ 	static unsigned logged;
+ 	if (logged++ % 10 == 0) {
+ 		IOLog("SWEET BATTERY: %u%% %umV %dmA rem=%umAh full=%umAh\n",
+@@ -295,7 +307,12 @@ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+ 	if (self && self->fRunning) {
+ 		self->poll();
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++		/* 20 s on external power (4x margin under 80 s MAX77854 WDT); 30 s on battery. */
++		sender->setTimeoutMS(self->fExternal ? 20000 : 30000);
++#else
+ 		sender->setTimeoutMS(30000);
++#endif
+ 	}
+ }
+ 
+@@ -321,7 +338,11 @@ SweetBattery::start(IOService *provider)
+ 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+ 			fTimerAdded = true;
+ 			fRunning = true;
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++			fTimer->setTimeoutMS(fExternal ? 20000 : 30000);
++#else
+ 			fTimer->setTimeoutMS(30000);
++#endif
+ 		} else {
+ 			fReal = false;
+ 			poll();
