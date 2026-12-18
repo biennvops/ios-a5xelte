@@ -937,6 +937,21 @@ Para el 8890 (kernel de Samsung `drivers/video/fbdev/exynos/decon_8890`, GPL; co
   - AWDL + `KEV_IEEE80211` + descubrimiento mutuo con MacBook: `HEROLTE AWDL: discovered peer 7e:d8:30:c6:55:f0 (subtype=0x3 len=1041)`, `synced to Master ... metric=528`, **`apple80211[awdl0]: KEV peer presence 7e:d8:30:c6:55:f0 present=1`**; `ndp -an` en el MacBook registró **`fe80::e001:f9ff:fe35:d6aa%awdl0 awdl0 permanent R`**; `HEROLTE AWDL HW: wl0/wl1 cnt=0 (txctl=3890 -> 5309, txerr=0)`, `0` errores `dngl_finddev`. (Prueba visual interactiva de Share Sheet AirDrop con pantalla desbloqueada pendiente de acción humana opcional.)
   - Estabilidad y regresiones acumuladas: `0` crashes (`SpringBoard`/`backboardd`/`thermalmonitord`/`sharingd`/`mDNSResponder`/`wifip2pd`/`mediaserverd`/`bluetoothd`), sueño profundo pantalla apagada intacto (`SoC 45 C`, `Mongoose down, bus low, mif 528, pcie 0x14`, Apollo `C2` activo), `0408` cargador (`ma=+84 mv=4349 kicks=9`), `0409` MFC (`pd-mfc=0`), `0410` sensores (`mask=0xf susp=1 clients=0x3f`).
 
+## 2026-12-19 — hero2lte: arranque real BCM4774 por SPI1 y sensores físicos en vivo (`0412`)
+
+- **Parche y herramienta (`xnu/patches/0412-herolte-sensors-stage2-spi1-bcm4774.patch`, `tools/herolte-ssp-ctl.c`, compilado/enlazado localmente en `artifacts/xnu-0412/kernel.development.herolte` sobre `0411`, `0` instrucciones LSE en kernel y `herolte-ssp-ctl`):**
+  - Corrige relojes SPI1 reales en `CMU_PERIC1` (`PCLK_SPI1` bit `19`, `SCLK_SPI1` `0x844` bit `0`, `MUX_SCLK_SPI1_USER` `0x208` bit `12`) y divisor `2,0 MHz` en `CMU_TOP` (`0x338`/`0x498`/`0x944`) para ROM BCM4774; corrige protocolo BBD (TX RPC `0x20` vs RX `0x21`, auto-ACK y `SYNC_CONFIRM`) e implementa `boot-fw` exacto de `lhd` (`16×0x80 AutoBaud` → `StartRemoteSync` → `558` RPCs de `bcm4774_fw.bin` → `StartService(0x00800001)` → re-sync), parseo Samsung `0x37` (`MSG2AP_INST_BYPASS_DATA`) + IDs `hero2lte` y drenado `HEROLTE_SSP_IOC_POLL` sin romper `susp=1 mreq=0`.
+- **Verificación en vivo en `hero2lte` (`backup/hero2lte/xnu-boot-0412.img` `18.466.832` B, `sha256 5572e6aa…8cf4263`, flasheado sólo en `BOOT` con readback SHA-256 verificado, acumulado `0408`–`0412`):**
+  - `/tmp/herolte-ssp-ctl boot-fw /private/var/herolte/bcm4774_fw.bin`: `RemoteSync[1] rx=18 B (sync_confirm=1)`, `558 RPCs (510462 B, 140 replies) + StartService(0x00800001)`, `post-boot RemoteSync rx=933 B`, **`chipid=0x55`**, `bbd=104 → 169`, `ssp=90 → 154`, **`crc_err=0`**, `ssi_err=0`.
+  - Lecturas físicas reales sin `inject` (`herolte-ssp-ctl hid` + `kern.herolte_sensors_state`):
+    - **Acelerómetro físico**: `LIVE accel=(-128,179,-4110)` en reposo plano (`~4096 LSB/g` en Z) y `acc=-2930,-25,-3607` al inclinar el teléfono (`AppleSPUAccel` en vivo).
+    - **Giroscopio físico**: `LIVE gyro=(-109000,-54000,-16000)` → `(-22032,25032,-29392)` (nota de ajuste pendiente: escala actual divide de menos y `AppleSPUAccel` usa `8192` en vez de `4096 LSB/g`).
+    - **Brújula física (`AppleSPUCompass`)**: `compass=(-18.56, 1.38, 64.69) uT` (`~67 µT`).
+    - **Barómetro físico (`AppleSPUPressure`)**: `pressure=101.253 kPa` (presión atmosférica real).
+    - **Proximidad (`AppleSPUProx`)**: `LIVE prox det=0 raw=0`.
+  - Estabilidad y regresiones acumuladas (`0408`–`0412`): `0` crashes (`backboardd` pid `57`, `SpringBoard` pid `27`, `thermalmonitord` pid `54`, `wifip2pd`, `bluetoothd`, `mediaserverd`), `en0` `CONNECTED in 1574 ms`, `0408` cargador (`kicks=10 rec=0`), `0409` MFC (`pd-mfc=0`), `susp=1 mreq=0` observado con pantalla apagada.
+
+
 
 
 
