@@ -1469,6 +1469,50 @@ ssh_start(void)
        err == 0 ? "started" : "failed", (int)pid, err);
 }
 
+/*
+ * Non-blocking BCM4774 SSP sensor hub firmware boot on startup when both the
+ * signed helper binary and vendor firmware are staged in /private/var/herolte/.
+ */
+static void *
+sensors_start(__unused void *unused)
+{
+   const char *ctl = DROP_DIR "bin/herolte-ssp-ctl";
+   const char *fw = DROP_DIR "bcm4774_fw.bin";
+   if (access(ctl, X_OK) != 0 || access(fw, R_OK) != 0)
+      return NULL;
+   for (int i = 0; i < 15 && access("/dev/herolte-ssp", R_OK | W_OK) != 0; i++)
+      sleep(1);
+   if (access("/dev/herolte-ssp", R_OK | W_OK) != 0) {
+      herodrm_log("hero-run: sensors: /dev/herolte-ssp not ready");
+      return NULL;
+   }
+   sleep(2); /* allow kernel SPI1 init thread to finish */
+   posix_spawn_file_actions_t fa;
+   posix_spawn_file_actions_init(&fa);
+   posix_spawn_file_actions_addopen(&fa, 1, DROP_DIR "sensors-boot.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+   posix_spawn_file_actions_adddup2(&fa, 1, 2);
+   char *argv[] = { (char *)ctl, (char *)"boot-fw", (char *)fw, NULL };
+   pid_t pid = 0;
+   int err = posix_spawn(&pid, ctl, &fa, NULL, argv, environ);
+   posix_spawn_file_actions_destroy(&fa);
+   if (err != 0) {
+      herodrm_log("hero-run: sensors boot-fw spawn failed: %d", err);
+      return NULL;
+   }
+   int st = 0;
+   for (int i = 0; i < 300; i++) {
+      if (waitpid(pid, &st, WNOHANG) == pid)
+         break;
+      if (i == 299) {
+         kill(pid, SIGKILL);
+         waitpid(pid, &st, 0);
+      }
+      usleep(100000);
+   }
+   herodrm_log("hero-run: sensors boot-fw: pid %d status %#x", (int)pid, st);
+   return NULL;
+}
+
 int
 main(int main_argc, char **main_argv)
 {
@@ -1538,6 +1582,9 @@ main(int main_argc, char **main_argv)
    pthread_t devices;
    if (pthread_create(&devices, NULL, devices_start, NULL) == 0)
       pthread_detach(devices);
+   pthread_t sensors;
+   if (pthread_create(&sensors, NULL, sensors_start, NULL) == 0)
+      pthread_detach(sensors);
    ssh_start();
    sleep(20);
    load_env();

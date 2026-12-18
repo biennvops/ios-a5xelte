@@ -1,0 +1,219 @@
+diff --git a/bsd/dev/herolte_sensors.c b/bsd/dev/herolte_sensors.c
+--- a/bsd/dev/herolte_sensors.c
++++ b/bsd/dev/herolte_sensors.c
+@@ -286,8 +286,8 @@
+ #define SSP_CMD_BYPASS_SENSOR_ADD       0xa1u
+ #define SSP_CMD_BYPASS_SENSOR_REMOVE    0xa2u
+ #define SSP_CMD_CHANGE_DELAY            0xa3u
+-#define SSP_CMD_AP_STATUS_RESUME        0xd1u
+-#define SSP_CMD_AP_STATUS_SUSPEND       0xd2u
++#define SSP_CMD_AP_STATUS_RESUME        0xd3u   /* boot-stock.img @ 0x8f9ec8 (-0x2d) */
++#define SSP_CMD_AP_STATUS_SUSPEND       0xd4u   /* boot-stock.img @ 0x8f8dd0 (-0x2c) */
+ #define SSP_CMD_GET_FW_REV              0xf0u
+ #define SSP_CMD_GET_SCANNING_INFO       0x74u
+ 
+@@ -360,7 +360,8 @@
+ static uint8_t hs_bbd_rel_seq;
+ static uint32_t hs_bbd_log_cnt;
+ static uint32_t hs_ssp_log_cnt;
+-static uint32_t hs_live_log_cnt;
++static uint8_t  hs_live_log_per_sns[16];
++static uint32_t hs_active_sns_mask;
+ static uint32_t hs_ssp_ack_cnt;
+ static uint8_t hs_pending_tx_buf[256];
+ static uint16_t hs_pending_tx_len;
+@@ -715,21 +716,28 @@
+ 	hs_last_acc[1] = ry;
+ 	hs_last_acc[2] = rz;
+ 
+-	/* 8192 LSB = 1.0 G -> 1.0 in 16.16 fixed = 65536 -> multiply by 8 */
+-	sweet_hid_accel(x * 8, y * 8, z * 8);
++	/* K6DS3TR hero2lte (+/-8g): 4096 LSB = 1.0 G -> 1.0 in 16.16 fixed = 65536 -> multiply by 16 */
++	sweet_hid_accel(x * 16, y * 16, z * 16);
+ }
+ 
+ static void
+-hs_dispatch_gyro_raw(int16_t gx, int16_t gy, int16_t gz)
++hs_dispatch_gyro_raw(int32_t gx, int32_t gy, int32_t gz)
+ {
+-	hs_last_gyro[0] = gx;
+-	hs_last_gyro[1] = gy;
+-	hs_last_gyro[2] = gz;
++	/* BCM4774 K6DS3TR gyro s32 is in udps (1,000,000 LSB = 1.0 deg/s, quantized in 1000 = 1 mdps).
++	 * Store clamped mdps in hs_last_gyro[3] and convert udps -> 16.16 fixed deg/s. */
++	int32_t mx = gx / 1000;
++	int32_t my = gy / 1000;
++	int32_t mz = gz / 1000;
++	if (mx > 32767) mx = 32767; else if (mx < -32767) mx = -32767;
++	if (my > 32767) my = 32767; else if (my < -32767) my = -32767;
++	if (mz > 32767) mz = 32767; else if (mz < -32767) mz = -32767;
++	hs_last_gyro[0] = (int16_t)mx;
++	hs_last_gyro[1] = (int16_t)my;
++	hs_last_gyro[2] = (int16_t)mz;
+ 
+-	/* 16.4 LSB/(deg/s) for +/-2000 dps -> fixed = raw * 65536 / 16.4 ~= raw * 3996 */
+-	int32_t fx = (int32_t)((int64_t)(-gy) * 3996LL);
+-	int32_t fy = (int32_t)((int64_t)( gx) * 3996LL);
+-	int32_t fz = (int32_t)((int64_t)(-gz) * 3996LL);
++	int32_t fx = (int32_t)(((int64_t)(-gy) * 65536LL) / 1000000LL);
++	int32_t fy = (int32_t)(((int64_t)( gx) * 65536LL) / 1000000LL);
++	int32_t fz = (int32_t)(((int64_t)(-gz) * 65536LL) / 1000000LL);
+ 	sweet_hid_gyro(fx, fy, fz);
+ }
+ 
+@@ -762,15 +770,15 @@
+ 		int16_t z = (int16_t)(df[idx + 4] | ((uint16_t)df[idx + 5] << 8));
+ 		idx += 6u;
+ 		if (idx + 8u <= len) idx += 8u;
+-		if (hs_live_log_cnt < 8u) {
+-			hs_live_log_cnt++;
++		if (hs_live_log_per_sns[SSP_SENSOR_ACCEL] < 2u) {
++			hs_live_log_per_sns[SSP_SENSOR_ACCEL]++;
+ 			printf("HEROLTE SENSORS: LIVE accel=(%d,%d,%d)\n", x, y, z);
+ 		}
+ 		hs_dispatch_accel_raw(x, y, z);
+ 		break;
+ 	}
+ 	case SSP_SENSOR_GYRO: {
+-		/* 12 bytes: s32 x, y, z (boot-stock.img @ 0x8fc8a0) + 8-byte ts */
++		/* 12 bytes: s32 x, y, z in udps (boot-stock.img @ 0x8fc8a0) + 8-byte ts */
+ 		if (idx + 12u > len) { *idxp = len; return; }
+ 		int32_t x = (int32_t)(df[idx] | ((uint32_t)df[idx + 1] << 8) |
+ 		    ((uint32_t)df[idx + 2] << 16) | ((uint32_t)df[idx + 3] << 24));
+@@ -780,11 +788,11 @@
+ 		    ((uint32_t)df[idx + 10] << 16) | ((uint32_t)df[idx + 11] << 24));
+ 		idx += 12u;
+ 		if (idx + 8u <= len) idx += 8u;
+-		if (hs_live_log_cnt < 8u) {
+-			hs_live_log_cnt++;
++		if (hs_live_log_per_sns[SSP_SENSOR_GYRO] < 2u) {
++			hs_live_log_per_sns[SSP_SENSOR_GYRO]++;
+ 			printf("HEROLTE SENSORS: LIVE gyro=(%d,%d,%d)\n", x, y, z);
+ 		}
+-		hs_dispatch_gyro_raw((int16_t)x, (int16_t)y, (int16_t)z);
++		hs_dispatch_gyro_raw(x, y, z);
+ 		break;
+ 	}
+ 	case SSP_SENSOR_MAG_UNCAL: {
+@@ -812,8 +820,8 @@
+ 		int16_t z = (int16_t)(df[idx + 4] | ((uint16_t)df[idx + 5] << 8));
+ 		idx += 7u;
+ 		if (idx + 8u <= len) idx += 8u;
+-		if (hs_live_log_cnt < 8u) {
+-			hs_live_log_cnt++;
++		if (hs_live_log_per_sns[SSP_SENSOR_MAG] < 2u) {
++			hs_live_log_per_sns[SSP_SENSOR_MAG]++;
+ 			printf("HEROLTE SENSORS: LIVE mag=(%d,%d,%d)\n", x, y, z);
+ 		}
+ 		hs_dispatch_mag_raw(x, y, z);
+@@ -827,8 +835,8 @@
+ 		idx += 6u;
+ 		if (idx + 8u <= len) idx += 8u;
+ 		hs_last_baro_pa = raw_p;
+-		if (hs_live_log_cnt < 8u) {
+-			hs_live_log_cnt++;
++		if (hs_live_log_per_sns[SSP_SENSOR_BARO] < 2u) {
++			hs_live_log_per_sns[SSP_SENSOR_BARO]++;
+ 			printf("HEROLTE SENSORS: LIVE baro raw=%d\n", raw_p);
+ 		}
+ 		/* LPS25H: 4096 LSB/hPa = 40960 LSB/kPa -> 16.16 fixed kPa */
+@@ -845,8 +853,8 @@
+ 		if (idx + 8u <= len) idx += 8u;
+ 		hs_last_prox_det = det;
+ 		hs_last_prox_raw = raw;
+-		if (hs_live_log_cnt < 8u) {
+-			hs_live_log_cnt++;
++		if (hs_live_log_per_sns[SSP_SENSOR_PROX] < 2u) {
++			hs_live_log_per_sns[SSP_SENSOR_PROX]++;
+ 			printf("HEROLTE SENSORS: LIVE prox det=%u raw=%u\n", det, raw);
+ 		}
+ 		sweet_hid_prox(det ? 1 : 0, raw);
+@@ -869,9 +877,10 @@
+ 		uint16_t w = (uint16_t)(df[idx + 14] | ((uint16_t)df[idx + 15] << 8));
+ 		idx += 18u;
+ 		if (idx + 8u <= len) idx += 8u;
++		if (lux == 0 && w > 0) lux = w;
+ 		hs_last_lux = lux;
+-		if (hs_live_log_cnt < 8u) {
+-			hs_live_log_cnt++;
++		if (hs_live_log_per_sns[SSP_SENSOR_LIGHT] < 2u) {
++			hs_live_log_per_sns[SSP_SENSOR_LIGHT]++;
+ 			printf("HEROLTE SENSORS: LIVE light lux=%u rgbw=(%u,%u,%u,%u)\n", lux, r, g, b, w);
+ 		}
+ 		sweet_hid_als(lux, w, r, g, b);
+@@ -1338,6 +1347,8 @@
+ 	lck_mtx_lock(&hs_mtx);
+ 	hs_spi1_init_hw();
+ 	lck_mtx_unlock(&hs_mtx);
++
++	uint32_t idle_ticks = 0;
+ 
+ 	for (;;) {
+ 		if (!hs_enable || !hs_hw_ready) {
+@@ -1357,6 +1368,7 @@
+ 				hs_suspended = true;
+ 				lck_mtx_unlock(&hs_mtx);
+ 			}
++			idle_ticks = 0;
+ 			hs_msleep(2000);
+ 			continue;
+ 		}
+@@ -1368,6 +1380,7 @@
+ 				(void)hs_ssp_send_msg_locked(SSP_CMD_AP_STATUS_RESUME, 0u, 1u, 0u, NULL);
+ 			}
+ 			lck_mtx_unlock(&hs_mtx);
++			idle_ticks = 0;
+ 		}
+ 
+ 		int mode = hs_mode;
+@@ -1377,19 +1390,35 @@
+ 		}
+ 
+ 		if (hs_host_req()) {
++			idle_ticks = 0;
+ 			lck_mtx_lock(&hs_mtx);
+-			int n = hs_ssi_read_locked(buf, sizeof(buf), hs_mode == HS_MODE_BBD_SSP);
+-			if (n > 0) {
+-				if (hs_mode == HS_MODE_PASSTHRU) {
+-					hs_pt_ring_push(buf, (uint32_t)n);
+-				} else if (hs_mode == HS_MODE_BBD_SSP) {
+-					hs_bbd_feed_bytes(buf, (uint32_t)n);
++			int lim = (hs_mode == HS_MODE_BBD_SSP) ? 8 : 2;
++			while (hs_host_req() && lim-- > 0) {
++				int n = hs_ssi_read_locked(buf, sizeof(buf), hs_mode == HS_MODE_BBD_SSP);
++				if (n > 0) {
++					if (hs_mode == HS_MODE_PASSTHRU) {
++						hs_pt_ring_push(buf, (uint32_t)n);
++					} else if (hs_mode == HS_MODE_BBD_SSP) {
++						hs_bbd_feed_bytes(buf, (uint32_t)n);
++					}
++				} else {
++					break;
+ 				}
+ 			}
+ 			lck_mtx_unlock(&hs_mtx);
+ 			hs_msleep(10);
+ 		} else {
+-			hs_msleep(mode == HS_MODE_PASSTHRU ? 20 : 50);
++			/* While screen-on in BBD_SSP with active sensors, periodically probe SSI if quiet >500 ms */
++			if (mode == HS_MODE_BBD_SSP && hs_active_sns_mask != 0 && ++idle_ticks >= 25u) {
++				idle_ticks = 0;
++				lck_mtx_lock(&hs_mtx);
++				int n = hs_ssi_read_locked(buf, sizeof(buf), true);
++				if (n > 0) {
++					hs_bbd_feed_bytes(buf, (uint32_t)n);
++				}
++				lck_mtx_unlock(&hs_mtx);
++			}
++			hs_msleep(20);
+ 		}
+ 	}
+ }
+@@ -1678,6 +1707,7 @@
+ 		if (mask == 0) {
+ 			mask = 0x3fu; /* default: accel, gyro, als, prox, mag, baro */
+ 		}
++		hs_active_sns_mask = mask;
+ 		/* Drain any queued MCU boot packets first, then send RESUME + GET_CHIPID */
+ 		for (unsigned q = 0; q < 10; q++) {
+ 			lck_mtx_lock(&hs_mtx);

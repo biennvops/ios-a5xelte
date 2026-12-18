@@ -951,6 +951,21 @@ Para el 8890 (kernel de Samsung `drivers/video/fbdev/exynos/decon_8890`, GPL; co
     - **Proximidad (`AppleSPUProx`)**: `LIVE prox det=0 raw=0`.
   - Estabilidad y regresiones acumuladas (`0408`–`0412`): `0` crashes (`backboardd` pid `57`, `SpringBoard` pid `27`, `thermalmonitord` pid `54`, `wifip2pd`, `bluetoothd`, `mediaserverd`), `en0` `CONNECTED in 1574 ms`, `0408` cargador (`kicks=10 rec=0`), `0409` MFC (`pd-mfc=0`), `susp=1 mreq=0` observado con pantalla apagada.
 
+## 2026-12-19 — hero2lte: calibración física, streaming continuo y auto-arranque BCM4774 (`0413`)
+
+- **Parche y `hero-run` (`xnu/patches/0413-herolte-sensors-polish.patch`, `gpu/eagl/test/hero-run.c`, compilado/enlazado localmente en `artifacts/xnu-0413/` sobre `0412`, `0` instrucciones LSE en kernel, `herolte-ssp-ctl` y `hero-run`):**
+  - Escala física real en `herolte_sensors.c`: acelerómetro `4096 LSB/g` (`* 16`), giroscopio `s32` en `udps` (`1.000.000 = 1 dps`, sin truncado `int16_t`), comandos `SSP_CMD_AP_STATUS_RESUME` (`0xD3`) y `SUSPEND` (`0xD4`) corregidos + drenado multi-chunk mientras la pantalla está encendida (manteniendo `susp=1 mreq=0` con pantalla apagada), registro `LIVE` por tipo de sensor incluyendo `LIGHT=9`, y arranque automático no bloqueante (`sensors_start` en `hero-run.c` → `/private/var/herolte/bin/herolte-ssp-ctl boot-fw /private/var/herolte/bcm4774_fw.bin`).
+- **Verificación en vivo en `hero2lte` (`backup/hero2lte/xnu-boot-0413.img` `18.466.832` B, `sha256 03d318cf…a29dc5`, flasheado sólo en `BOOT` con readback SHA-256 verificado, acumulado `0408`–`0413`):**
+  - Auto-arranque sin comandos manuales: `hero-run: sensors boot-fw: pid 136 status 0`, `chipid=0x55`, streaming continuo en pantalla encendida a `>33 pkt/s` (`bbd=48 → 150 → 254 → 333`, `ssp=34 → 136 → 240 → 319`, `crc=0`, `err=0`).
+  - Unidades físicas reales en `IOHIDEventService` (`herolte-ssp-ctl hid`, `Summary: thermal_ok=20 motion_env_ok=6`, sin `inject`):
+    - **`AppleSPUAccel`**: `(-0.099, -0.051, 1.002) g` (`|g| = 1,008 g`).
+    - **`AppleSPUGyro`**: `(0.058, -0.110, 0.016) dps` en reposo.
+    - **`AppleSPUCompass`**: `(-11.12, 10.94, 43.06) uT`.
+    - **`AppleSPUPressure`**: `101.226 kPa`.
+    - **`AppleSPUProx` / `AppleSPUALS`**: `LIVE prox det=0 raw=0`, `LIVE light lux=0 rgbw=(0,0,0,0)`.
+  - Pantalla apagada (`>65 s`) y regresiones acumuladas (`0408`–`0413`): `susp=1 mreq=0` con **`0` transacciones SPI** durante los `65 s` (`ssi=2243/834`, `bbd=333`, `ssp=319` fijos), `SoC 47 C` (`Mongoose down, bus low, mif 528, pcie 0x14`), Apollo `C2` activo, `0` crashes (`backboardd`/`SpringBoard`/`thermalmonitord`/`wifip2pd`/`bluetoothd`/`mediaserverd`), `0408` cargador (`ma=+56 avg=+73 mv=4347 kicks=11 rec=0`), `0409` MFC (`pd-mfc=0`), `0411` Wi-Fi `CONNECTED in 1552 ms` y BT `0 lost, 0 resyncs`.
+
+
 
 
 
