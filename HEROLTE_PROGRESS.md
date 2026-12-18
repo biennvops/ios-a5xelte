@@ -925,6 +925,19 @@ Para el 8890 (kernel de Samsung `drivers/video/fbdev/exynos/decon_8890`, GPL; co
   - `/private/var/herolte/bin/herolte-ssp-ctl probe` (diagnóstico para Etapa 2 FW BCM4774): `Initial: gps_pwr=0 host_req=0 mcu_req=0 mcu_resp=1 spi_st=0`, `After reset+MCU_REQ=1: gps_pwr=1 host_req=0 mcu_req=1 mcu_resp=1`, `Raw SSI READ(2) reply: 00 00`, `Autobaud[4] w=16 host_req=0 mcu_resp=1 -> 0 bytes`.
   - Sueño profundo y regresiones acumuladas (`0408` + `0409` + `0410`): pantalla apagada con `kern.herolte_sensors_state: susp=1 mreq=0 err=0`, `Mongoose down, bus low, mif 528, pcie 0x14`, `Big cluster 0%`, Apollo `C2` activo; cargador `0408` activo (`ma=+131 avg=+140 mv=4347 kicks=9 rec=0`), MFC `0409` apagado (`kern.herolte_mfc_power: 0`), Wi-Fi `CONNECTED in 1585 ms`, BT `0 lost, 0 resyncs`.
 
+## 2026-12-19 — hero2lte: BLE Continuity Multi-Adv/0xfce9, AWDL RSDB HW ACK y eventos `KEV_IEEE80211` (`0411`)
+
+- **Parche (`xnu/patches/0411-herolte-airdrop-ble-ack-kev.patch`, `herolte_gl.c` + `herolte_wifi.c` + `sweet_apple80211.c` + `sweet_net.c` + `hakios.net.h`, compilado/enlazado localmente en `artifacts/xnu-0411/kernel.development.herolte` sobre `0410`, `0` instrucciones LSE):**
+  - `herolte_gl.c`: intercepta `0xfce9` localmente (evitando filtrado APCF incompatible en BCM4359 para mantener `le02`), traduce Multi-Adv Apple Broadcom `0xfd48..0xfd4e` (8 ranuras, prioridad AirDrop `0x05`) a HCI BT 4.2 estándar (`0x2005`/`0x2006`/`0x2008`/`0x200a` con pausa en pantalla apagada) y agrega autoprueba `kern.herolte_bt_madv_test=1` (baliza AirDrop `0x05` de `5 s`).
+  - `herolte_wifi.c`: sube `wl1` (`p2p_ifadd` + `cur_etheraddr(ifidx=1, awdl.mac)`, `mac_rc=0`) sólo cuando `en0` ya está conectado (`>= 3 s`, `en0_ch != 0`), elimina consultas `ifidx=1` con `wl1` caído (sin `dngl_finddev`) y agrega `kern.herolte_awdl_ack` / `kern.herolte_awdl_auto`.
+  - `sweet_apple80211.c` + `sweet_net.c`: corrige `APPLE80211_IOC_AWDL_OPER_MODE` (`217`), atiende ioctls AWDL y publica `KEV_DL_AWDL_UNRESTRICTED` + eventos `KEV_IEEE80211_CLASS` (`M_DRIVER_AVAILABLE`, `M_LINK_CHANGED`, `M_AWDL_SYNC_STATE_CHANGED`, `M_AWDL_CHAN_SEQ_CHANGED`, `M_PEER_PRESENCE`, `M_PEER_CACHE_CONTROL`) hacia `wifip2pd`/`mDNSResponder`.
+- **Verificación en vivo en `hero2lte` (`backup/hero2lte/xnu-boot-0411.img` `18.466.832` B, `sha256 706fc4ca…7d3ce27`, flasheado sólo en `BOOT` con readback SHA-256 verificado, acumulado `0408`+`0409`+`0410`+`0411`):**
+  - `en0` auto-conectó limpio en `1899 ms` (`22:0b:8b:f4:6f:b3, -66 dBm`) sin interferencia ni rebote `UP/DOWN` de `wl1`; `HEROLTE AWDL: RSDB wl1 (ifidx=1) UP ch=44 (cs=0xe12a) en0_ch=1 mac=e2:01:f9:35:d6:aa hw=e2:01:f9:35:d6:aa mac_rc=0`.
+  - BLE Continuity y Multi-Adv: `kern.herolte_bt_madv_test=1` completó **`NOTEFE BT MADV: test AirDrop beacon finished (ok=3 err=0)`**; `NOTEFE BT: bridge: ... 0 lost, 0 resyncs (fce9=146 madv ops=4/0/0/0/0/0/2 ok=4 err=0 airdrop=1 scan=9/9 stdadv=1)`, `le02:18`, sin `0xfce9` ni `0xfd48..0xfd4e` rechazados por el chip.
+  - AWDL + `KEV_IEEE80211` + descubrimiento mutuo con MacBook: `HEROLTE AWDL: discovered peer 7e:d8:30:c6:55:f0 (subtype=0x3 len=1041)`, `synced to Master ... metric=528`, **`apple80211[awdl0]: KEV peer presence 7e:d8:30:c6:55:f0 present=1`**; `ndp -an` en el MacBook registró **`fe80::e001:f9ff:fe35:d6aa%awdl0 awdl0 permanent R`**; `HEROLTE AWDL HW: wl0/wl1 cnt=0 (txctl=3890 -> 5309, txerr=0)`, `0` errores `dngl_finddev`. (Prueba visual interactiva de Share Sheet AirDrop con pantalla desbloqueada pendiente de acción humana opcional.)
+  - Estabilidad y regresiones acumuladas: `0` crashes (`SpringBoard`/`backboardd`/`thermalmonitord`/`sharingd`/`mDNSResponder`/`wifip2pd`/`mediaserverd`/`bluetoothd`), sueño profundo pantalla apagada intacto (`SoC 45 C`, `Mongoose down, bus low, mif 528, pcie 0x14`, Apollo `C2` activo), `0408` cargador (`ma=+84 mv=4349 kicks=9`), `0409` MFC (`pd-mfc=0`), `0410` sensores (`mask=0xf susp=1 clients=0x3f`).
+
+
 
 
 
