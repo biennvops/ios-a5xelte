@@ -111,7 +111,7 @@ jobs:
           if [[ "$MACOS_VERSION" == 15.* ]]; then
             # xnu-11215: Xcode 16.2, as Bergamota builds it
             XC=$(ls -d /Applications/Xcode_16.2*.app 2>/dev/null | sort -V | tail -1)
-            [ -n "$XC" ] || XC=$(ls -d /Applications/Xcode_16.*.app | sort -V | head -1)
+            [ -n "$XC" ] || XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | head -1)
           else
             # Prefer an Xcode 15.x (iig ABI above); otherwise the oldest one.
             XC=$(ls -d /Applications/Xcode_15*.app 2>/dev/null | sort -V | tail -1)
@@ -174,26 +174,50 @@ jobs:
           PY
           exit 1
 
-      - name: Package build tree for local compiles
+      - name: Package build tree for local compiles and links
         if: always()
         run: |
-          # Generated headers, config option headers, mig output and the patched
-          # source: enough to re-run any single compile command from the log locally.
+          # Patched xnu sources, generated headers, .CFLAGS/.CXXFLAGS, static
+          # link archive, linkarguments/alias.exp, libfirehose_kernel.a and SDK
+          # kernel platform headers: self-contained for fast local builds/links.
+          KC=$(echo "$KERNEL_CONFIG" | tr A-Z a-z)
+          MC=$(echo "$MACHINE_CONFIG" | tr A-Z a-z)
+          OBJCFG="${KERNEL_CONFIG}_ARM64_${MACHINE_CONFIG}"
           SDK=$(xcrun --sdk macosx --show-sdk-path)
-          mkdir -p sdk-kernel-platform
-          cp -R "$SDK/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform" sdk-kernel-platform/ || true
-          tar czf buildtree.tgz \
+          rm -rf bt-stage
+          mkdir -p bt-stage/sdk-kernel-platform bt-stage/fakeroot/usr/local/lib/kernel bt-stage/link
+          cp -R "$SDK/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform" bt-stage/sdk-kernel-platform/ || true
+          tar cf - \
             --exclude='*.o' --exclude='*.cpo' --exclude='*.a' --exclude='*.dSYM' --exclude='*.unstripped' \
-            --exclude='kernel.development.*' --exclude='.git' \
-            -C dxb build/xnu.obj fakeroot/usr/local/include xnu \
-            -C .. sdk-kernel-platform
-          ls -la buildtree.tgz
+            --exclude="kernel.${KC}.*" --exclude='.git' \
+            -C dxb build/xnu.obj fakeroot/usr/local/include xnu | tar xf - -C bt-stage
+          if [ -f dxb/fakeroot/usr/local/lib/kernel/libfirehose_kernel.a ]; then
+            cp dxb/fakeroot/usr/local/lib/kernel/*.a bt-stage/fakeroot/usr/local/lib/kernel/
+            cp dxb/fakeroot/usr/local/lib/kernel/libfirehose_kernel.a bt-stage/libfirehose_kernel.a
+          fi
+          LINKDIR="dxb/fakeroot/System/Library/Kernels/kernel.${KC}.${MC}.link"
+          if [ -d "$LINKDIR" ]; then
+            for f in "$LINKDIR"/*; do
+              [ -e "$f" ] || continue
+              case "$(basename "$f")" in *.dSYM) continue ;; esac
+              cp -R "$f" bt-stage/link/
+            done
+          fi
+          if [ ! -f "bt-stage/link/kernel.${KC}.${MC}.a" ] && [ -f "dxb/build/xnu.obj/${OBJCFG}/link.filelist" ]; then
+            (cd "dxb/build/xnu.obj/${OBJCFG}" && libtool -static -o "$OLDPWD/bt-stage/link/kernel.${KC}.${MC}.a" -filelist link.filelist)
+          fi
+          for f in .LDFLAGS all-alias.exp all-kpi.exp symbolsets.plist; do
+            [ -f "dxb/build/xnu.obj/${OBJCFG}/$f" ] && cp "dxb/build/xnu.obj/${OBJCFG}/$f" bt-stage/link/
+          done
+          [ -f build.log ] && cp build.log bt-stage/build.log
+          tar czf xnu-buildtree-11215.tar.gz -C bt-stage .
+          ls -lh xnu-buildtree-11215.tar.gz bt-stage/link
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: xnu-buildtree-${{ matrix.runner }}
-          path: buildtree.tgz
+          name: xnu-buildtree-11215
+          path: xnu-buildtree-11215.tar.gz
           retention-days: 7
 
       - name: Inspect closed KDK support libs
